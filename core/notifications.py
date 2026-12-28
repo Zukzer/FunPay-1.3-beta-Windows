@@ -1,0 +1,223 @@
+# -*- coding: utf-8 -*-
+"""Уведомления: Telegram (сообщения и команды) и Lolka (входящий вебхук)."""
+import json
+import threading
+import urllib.parse
+import urllib.request
+
+from .version import APP_VERSION
+
+DEFAULT_API_BASE = "https://api.telegram.org"
+LOLKA_MAX_TEXT = 2000
+
+
+class TelegramNotifier:
+    """Отправляет сообщения в Telegram и опрашивает команды владельца.
+
+    transport можно передать в тестах: функция(chat_id, text).
+    """
+
+    def __init__(self, settings, log, transport=None, api_base: str = DEFAULT_API_BASE):
+        self.settings = settings
+        self.log = log
+        self.transport = transport
+        self.api_base = api_base.rstrip("/")
+        self._offset = 0
+        self._poll_lock = threading.Lock()
+
+    def enabled(self) -> bool:
+        return bool(
+            self.settings.get("telegram_enabled")
+            and (self.settings.get("telegram_token") or "").strip()
+            and str(self.settings.get("telegram_chat_id") or "").strip()
+        )
+
+    def send(self, text: str, sync: bool = False) -> bool:
+        if not self.enabled() or not text:
+            return False
+        if self.transport is not None:
+            try:
+                self.transport(str(self.settings.get("telegram_chat_id")).strip(), str(text))
+                return True
+            except Exception as exc:  # noqa: BLE001
+                self.log.error(f"Telegram: ошибка отправки: {exc}")
+                return False
+        if sync:
+            return self._send_sync(str(text))
+        threading.Thread(target=self._send_sync, args=(str(text),),
+                         name="TelegramSend", daemon=True).start()
+        return True
+
+    def _request(self, method: str, payload: dict) -> dict:
+        token = (self.settings.get("telegram_token") or "").strip()
+        url = f"{self.api_base}/bot{token}/{method}"
+        data = urllib.parse.urlencode(payload).encode("utf-8")
+        request = urllib.request.Request(url, data=data, method="POST")
+        with urllib.request.urlopen(request, timeout=8) as response:
+            raw = response.read().decode("utf-8", errors="replace")
+        return json.loads(raw)
+
+    def _send_sync(self, text: str) -> bool:
+        try:
+            response = self._request("sendMessage", {
+                "chat_id": str(self.settings.get("telegram_chat_id")).strip(),
+                "text": text[:4000],
+            })
+            if not response.get("ok"):
+                self.log.error(f"Telegram: {response.get('description', 'ошибка отправки')}")
+                return False
+            return True
+        except Exception as exc:  # noqa: BLE001
+            self.log.error(f"Telegram: не удалось отправить сообщение: {exc}")
+            return False
+
+    def poll_commands(self, handler):
+        """Забирает новые сообщения-команды от владельца и отвечает через handler(text)."""
+        if not self.enabled() or self.transport is not None:
+            return
+        with self._poll_lock:
+            try:
+                response = self._request("getUpdates", {
+                    "offset": str(self._offset),
+                    "timeout": "0",
+                    "allowed_updates": json.dumps(["message"]),
+                })
+            except Exception as exc:  # noqa: BLE001
+                self.log.error(f"Telegram: ошибка получения команд: {exc}")
+                return
+            if not response.get("ok"):
+                return
+            owner_chat = str(self.settings.get("telegram_chat_id")).strip()
+            for update in response.get("result", []):
+                try:
+                    self._offset = max(self._offset, int(update.get("update_id", 0)) + 1)
+                except Exception:  # noqa: BLE001
+                    pass
+                message = update.get("message") or {}
+                chat = message.get("chat") or {}
+                if str(chat.get("id", "")) != owner_chat:
+                    continue
+                text = (message.get("text") or "").strip()
+                if not text.startswith("/"):
+                    continue
+                try:
+                    reply = handler(text)
+                except Exception as exc:  # noqa: BLE001
+                    reply = f"Ошибка выполнения команды: {exc}"
+                if reply:
+                    self.send(reply, sync=True)
+
+
+def validate_lolka_webhook_url(url: str) -> tuple[bool, str]:
+    """Проверяет, что URL похож на HTTPS-адрес вебхука."""
+    value = str(url or "").strip()
+    if not value:
+        return False, "Укажите URL вебхука Lolka."
+    if any(ch.isspace() for ch in value):
+        return False, "URL вебхука не должен содержать пробелы."
+    parsed = urllib.parse.urlparse(value)
+    if parsed.scheme.lower() != "https" or not parsed.netloc:
+        return False, "URL вебхука должен начинаться с https://"
+    return True, ""
+
+
+def send_lolka_webhook(url: str, text: str, opener=None,
+                       timeout: float = 8.0) -> tuple[bool, str]:
+    """Отправляет сообщение во входящий вебхук Lolka. Возвращает (успех, текст ошибки)."""
+    valid, error = validate_lolka_webhook_url(url)
+    if not valid:
+        return False, error
+    url = str(url).strip()
+    content = str(text or "")[:LOLKA_MAX_TEXT]
+    if not content:
+        return False, "пустое сообщение"
+    payload = json.dumps({"content": content}, ensure_ascii=False).encode("utf-8")
+    request = urllib.request.Request(
+        url, data=payload, method="POST",
+        headers={
+            "Content-Type": "application/json",
+            "Accept": "application/json",
+            "User-Agent": f"FunPayBot/{APP_VERSION}",
+        },
+    )
+    open_func = opener or urllib.request.urlopen
+    try:
+        with open_func(request, timeout=timeout) as response:
+            status = getattr(response, "status", None)
+            if status is None and hasattr(response, "getcode"):
+                status = response.getcode()
+            try:
+                response.read()
+            except Exception:  # noqa: BLE001
+                pass
+        if status is not None and int(status) >= 400:
+            return False, f"HTTP {status}"
+        return True, ""
+    except Exception as exc:  # noqa: BLE001
+        code = getattr(exc, "code", None)
+        if code:
+            return False, f"HTTP {code}"
+        reason = getattr(exc, "reason", None)
+        if reason:
+            return False, f"ошибка сети: {str(reason)[:120]}"
+        return False, f"ошибка отправки ({type(exc).__name__})"
+
+
+class LolkaNotifier:
+    """Отправляет уведомления в канал Lolka через входящий вебхук.
+
+    transport можно передать в тестах: функция(url, text).
+    """
+
+    def __init__(self, settings, log, transport=None, opener=None, timeout: float = 8.0):
+        self.settings = settings
+        self.log = log
+        self.transport = transport
+        self.opener = opener
+        self.timeout = timeout
+
+    def enabled(self) -> bool:
+        url = str(self.settings.get("lolka_webhook_url") or "").strip()
+        valid, _ = validate_lolka_webhook_url(url)
+        return bool(self.settings.get("lolka_enabled") and valid)
+
+    def send(self, text: str, sync: bool = False) -> bool:
+        if not self.enabled() or not text:
+            return False
+        url = str(self.settings.get("lolka_webhook_url") or "").strip()
+        if self.transport is not None:
+            try:
+                self.transport(url, str(text))
+                return True
+            except Exception as exc:  # noqa: BLE001
+                self.log.error(f"Lolka: ошибка отправки ({type(exc).__name__})")
+                return False
+        if sync:
+            return self._send_sync(url, str(text))
+        threading.Thread(target=self._send_sync, args=(url, str(text)),
+                         name="LolkaSend", daemon=True).start()
+        return True
+
+    def _send_sync(self, url: str, text: str) -> bool:
+        ok, error = send_lolka_webhook(url, text, opener=self.opener, timeout=self.timeout)
+        if not ok:
+            self.log.error(f"Lolka: не удалось отправить сообщение — {error}")
+            return False
+        return True
+
+
+class MultiNotifier:
+    """Отправляет сообщение во все включённые каналы уведомлений."""
+
+    def __init__(self, *notifiers):
+        self.notifiers = [n for n in notifiers if n is not None]
+
+    def send(self, text: str, sync: bool = False) -> bool:
+        sent = False
+        for notifier in self.notifiers:
+            try:
+                if notifier.send(text, sync=sync):
+                    sent = True
+            except Exception:  # noqa: BLE001
+                continue
+        return sent

@@ -1,0 +1,179 @@
+# -*- coding: utf-8 -*-
+"""Smoke-тест: приложение импортируется и (если доступен Tk) окно создаётся и закрывается."""
+import os
+import sys
+import tempfile
+import unittest
+from types import SimpleNamespace
+
+BASE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if BASE not in sys.path:
+    sys.path.insert(0, BASE)
+
+
+class SmokeTests(unittest.TestCase):
+    def test_import_without_gui(self):
+        import app
+        from core import engine, importer, logger, settings, steamguard, storage, secrets, version
+        self.assertTrue(hasattr(app, "FunPayBotApp"))
+        self.assertTrue(hasattr(engine, "FunPayEngine"))
+        self.assertTrue(hasattr(settings, "Settings"))
+        self.assertTrue(hasattr(storage, "AccountStorage"))
+        self.assertTrue(hasattr(secrets, "protect"))
+        self.assertEqual(version.APP_VERSION, "1.3 beta")
+        self.assertEqual(os.path.abspath(app.BASE_DIR), os.path.abspath(BASE))
+
+    def test_gui_constructs_and_closes(self):
+        import tkinter as tk
+        try:
+            probe = tk.Tk()
+            probe.withdraw()
+            probe.destroy()
+        except Exception as exc:  # noqa: BLE001
+            self.skipTest(f"Tk недоступен: {exc}")
+
+        import app
+        from core.settings import Settings
+
+        tmp = tempfile.TemporaryDirectory()
+        old_paths = (app.DATA_DIR, app.CONFIG_PATH, app.DB_PATH, app.LOG_PATH)
+        old_is = app.autostart_mod.is_autostart_enabled
+        old_set = app.autostart_mod.set_autostart
+        app.autostart_mod.is_autostart_enabled = lambda: False
+        app.autostart_mod.set_autostart = lambda enabled, path: (True, "")
+        import tkinter.messagebox as mb
+        old_info = mb.showinfo
+        old_warn = mb.showwarning
+        mb.showinfo = lambda *a, **k: None
+        mb.showwarning = lambda *a, **k: None
+        window = None
+        try:
+            app.DATA_DIR = tmp.name
+            app.CONFIG_PATH = os.path.join(tmp.name, "config.json")
+            app.DB_PATH = os.path.join(tmp.name, "accounts.db")
+            app.LOG_PATH = os.path.join(tmp.name, "app.log")
+
+            window = app.FunPayBotApp()
+            window.update()
+            self.assertIn("1.3 beta", window.title())
+            tabs = [window.notebook.tab(t, "text") for t in window.notebook.tabs()]
+            self.assertEqual(tabs, ["Аккаунты", "Аренды", "Заказы и статистика",
+                                    "Настройки", "Журнал"])
+
+            # При изменении размера тяжёлая вкладка «Аккаунты» временно прячется
+            self.assertTrue(window.accounts_body.place_info())
+            window._on_accounts_frame_configure(
+                SimpleNamespace(widget=window.tab_accounts, width=900, height=640))
+            self.assertTrue(window._window_resizing)
+            self.assertEqual(window.accounts_body.place_info(), {})
+            self.assertIsNotNone(window._accounts_resize_after)
+            window._fit_accounts_body()
+            self.assertFalse(window._window_resizing)
+            self.assertTrue(window.accounts_body.place_info())
+
+            # Добавление через форму с дополнительными полями
+            window.v_lot.set("42")
+            window.v_login.set("gui_login")
+            window.v_password.set("gui_pass")
+            window.v_email.set("mail@example.com")
+            window.v_region.set("RU")
+            window.on_add_account()
+            self.assertEqual(len(window.tree.get_children()), 1)
+            self.assertIn("свободно 1", window.stock_var.get())
+            self.assertEqual(window.tree.item("1", "values")[4], "нет")
+            window.tree.selection_set("1")
+            window._update_account_card()
+            self.assertEqual(window.card_vars["sg"].get(), "нет")
+            self.assertIn("gui_login", window.card_vars["login"].get())
+
+            # Настройки: сохранение
+            window.s_golden.set("key123")
+            window.s_poll.set("5")
+            window.s_interval.set("30")
+            window.s_jitter.set("60")
+            window.s_low_stock.set("2")
+            window.s_work_start.set("09:00")
+            window.s_work_end.set("23:00")
+            window.t_delivery.delete("1.0", "end")
+            window.t_delivery.insert("1.0", "Данные: {login}/{password}/{steam_guard}/{email}")
+            window.t_sold_out.delete("1.0", "end")
+            window.t_sold_out.insert("1.0", "Нет товара")
+            window.t_auto_reply.delete("1.0", "end")
+            window.t_auto_reply.insert("1.0", "Здравствуйте!")
+            window.t_auto_reply_rules.delete("1.0", "end")
+            window.t_auto_reply_rules.insert("1.0", "не заходит | Напишите нам")
+            window.s_auto_reply.set(True)
+            window.s_reminder_1.set("30")
+            window.s_reminder_2.set("5")
+            window.t_rental_plans.delete("1.0", "end")
+            window.t_rental_plans.insert("1.0", "42 | 1h | Аренда 1 час")
+            window.s_review_reply_enabled.set(True)
+            window.s_review_reply_mode.set("все отзывы")
+            window.t_review_reply.delete("1.0", "end")
+            window.t_review_reply.insert("1.0", "Спасибо за отзыв, {buyer}!")
+            window.s_review_bonus_mode.set("только положительные")
+            window.s_review_bonus_minutes.set("90")
+            window._refresh_bonus_lot_choices()
+            lot_labels = [label for label in window.cmb_bonus_lot["values"]
+                          if label.startswith("42 ")]
+            self.assertTrue(lot_labels)
+            window.v_bonus_lot.set(lot_labels[0])
+            window.v_bonus_lot_hours.set("2")
+            self.assertTrue(window._add_bonus_rule())
+            self.assertEqual(window._collect_bonus_rules_text(), "42 | 2h")
+            window.s_review_min_stars.set("5")
+            window.s_check_interval_hours.set("4")
+            window.s_autostart.set(False)
+            lolka_url = "https://lolka.app/api/webhooks/123/test-token"
+            window.s_lolka_enabled.set(True)
+            window.s_lolka_webhook_url.set(lolka_url)
+            window.s_github_repo.set("Zukzer/FunPay-1.2-beta-Windows")
+            window.on_save_settings()
+
+            saved = Settings(app.CONFIG_PATH)
+            self.assertEqual(saved.get("golden_key"), "key123")
+            self.assertEqual(saved.get("poll_delay"), 5)
+            self.assertEqual(saved.get("delivery_template"),
+                             "Данные: {login}/{password}/{steam_guard}/{email}")
+            self.assertTrue(saved.get("auto_reply"))
+            self.assertIn("не заходит", saved.get("auto_reply_rules"))
+            self.assertEqual(saved.get("rental_plans"), "42 | 1h | Аренда 1 час")
+            self.assertEqual(saved.get("rental_reminder_1_minutes"), 30)
+            self.assertTrue(saved.get("review_reply_enabled"))
+            self.assertEqual(saved.get("review_reply_rating_mode"), "all")
+            self.assertEqual(saved.get("review_bonus_minutes"), 90)
+            self.assertEqual(saved.get("review_bonus_rules"), "42 | 2h")
+            self.assertEqual(saved.get("review_positive_min_stars"), 5)
+            self.assertTrue(saved.get("lolka_enabled"))
+            self.assertEqual(saved.get("lolka_webhook_url"), lolka_url)
+            self.assertEqual(saved.get("github_repo"), "Zukzer/FunPay-1.2-beta-Windows")
+            self.assertIsNotNone(window.btn_update)
+            self.assertEqual(saved.get("account_check_interval_hours"), 4)
+            window._refresh_accounts()
+            window._refresh_orders()
+            window._refresh_rentals()
+            # Закрытие окна крестиком всегда завершает приложение, даже если включён трей
+            original_close = window.on_close
+            closed = []
+            window.s_minimize_tray.set(True)
+            window.on_close = lambda: closed.append("closed")
+            window._on_window_close()
+            self.assertEqual(closed, ["closed"])
+            window.on_close = original_close
+            window.update()
+        finally:
+            if window is not None:
+                try:
+                    window.on_close()
+                except Exception:  # noqa: BLE001
+                    pass
+            mb.showinfo = old_info
+            mb.showwarning = old_warn
+            app.autostart_mod.is_autostart_enabled = old_is
+            app.autostart_mod.set_autostart = old_set
+            app.DATA_DIR, app.CONFIG_PATH, app.DB_PATH, app.LOG_PATH = old_paths
+            tmp.cleanup()
+
+
+if __name__ == "__main__":
+    unittest.main()

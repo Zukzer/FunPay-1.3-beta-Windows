@@ -1,0 +1,818 @@
+# -*- coding: utf-8 -*-
+"""Хранение аккаунтов (склад), заказов, аренд, отзывов и чатов в SQLite.
+
+Пароли, Steam Guard секреты, identity_secret, пароли почты и резервные коды
+шифруются Windows DPAPI при записи и расшифровываются при чтении (если доступно).
+"""
+import os
+import sqlite3
+import threading
+import time
+from datetime import datetime
+
+from . import secrets as secrets_mod
+
+# Статусы аккаунта
+STATUS_FREE = "свободен"
+STATUS_RESERVED = "резерв"
+STATUS_SOLD = "продан"
+STATUS_REFUNDED = "возврат"
+STATUS_RENTED = "арендован"
+STATUS_CHECK = "ожидает проверки"
+STATUS_PROBLEM = "требует внимания"
+
+# Статусы заказа
+ORDER_DELIVERED = "выдан"
+ORDER_SOLD_OUT = "нет товара"
+ORDER_ERROR = "ошибка"
+ORDER_REFUNDED = "возврат"
+
+PROCESSED_ORDER_STATUSES = (ORDER_DELIVERED, ORDER_SOLD_OUT, ORDER_REFUNDED)
+
+# Статусы аренды
+RENTAL_ACTIVE = "активна"
+RENTAL_EXPIRED = "истекла"
+RENTAL_RETURNED = "возвращена"
+RENTAL_REFUNDED = "возврат"
+RENTAL_CANCELLED = "отменена"
+
+_ACCOUNT_EXTRA_COLUMNS = {
+    "email": "TEXT DEFAULT ''",
+    "email_password": "TEXT DEFAULT ''",
+    "backup_codes": "TEXT DEFAULT ''",
+    "region": "TEXT DEFAULT ''",
+    "reserved_at": "REAL",
+    "sold_at": "REAL",
+    "order_id": "TEXT DEFAULT ''",
+    "identity_secret": "TEXT DEFAULT ''",
+    "last_check_at": "REAL",
+    "last_check_ok": "INTEGER",
+    "last_check_message": "TEXT DEFAULT ''",
+    "updated_at": "REAL",
+}
+
+_SENSITIVE_ACCOUNT_FIELDS = (
+    "password", "steam_guard", "email_password", "backup_codes", "identity_secret",
+)
+
+_ACCOUNT_EDITABLE_FIELDS = (
+    "lot_key", "login", "password", "steam_guard", "email", "email_password",
+    "backup_codes", "region", "note", "identity_secret",
+)
+
+_ORDER_FIELDS = ("chat_id", "buyer", "lot_key", "description", "price",
+                 "account_id", "account_login", "status", "created_at",
+                 "updated_at", "followup_due", "followup_sent",
+                 "order_kind", "rental_id")
+
+_ORDER_EXTRA_COLUMNS = {
+    "order_kind": "TEXT DEFAULT 'sale'",
+    "rental_id": "INTEGER",
+}
+
+
+class AccountStorage:
+    """Таблицы accounts, orders, rentals, chat_state, review_log."""
+
+    def __init__(self, db_path: str):
+        self.db_path = db_path
+        os.makedirs(os.path.dirname(db_path), exist_ok=True)
+        self._lock = threading.RLock()
+        self._conn = sqlite3.connect(db_path, check_same_thread=False)
+        self._conn.row_factory = sqlite3.Row
+        self._create_table()
+        self._migrate()
+        self._create_extra_tables()
+
+    def _create_table(self):
+        with self._lock:
+            self._conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS accounts (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    lot_key TEXT NOT NULL,
+                    login TEXT NOT NULL,
+                    password TEXT NOT NULL,
+                    steam_guard TEXT DEFAULT '',
+                    note TEXT DEFAULT '',
+                    status TEXT NOT NULL DEFAULT 'свободен',
+                    created_at REAL NOT NULL
+                )
+                """
+            )
+            self._conn.commit()
+
+    def _migrate(self):
+        with self._lock:
+            columns = {row["name"] for row in self._conn.execute("PRAGMA table_info(accounts)")}
+            changed = False
+            for name, definition in _ACCOUNT_EXTRA_COLUMNS.items():
+                if name not in columns:
+                    self._conn.execute(f"ALTER TABLE accounts ADD COLUMN {name} {definition}")
+                    changed = True
+            if changed:
+                self._conn.commit()
+
+    def _create_extra_tables(self):
+        with self._lock:
+            self._conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS orders (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    order_id TEXT UNIQUE NOT NULL,
+                    chat_id TEXT DEFAULT '',
+                    buyer TEXT DEFAULT '',
+                    lot_key TEXT DEFAULT '',
+                    description TEXT DEFAULT '',
+                    price REAL DEFAULT 0,
+                    account_id INTEGER,
+                    account_login TEXT DEFAULT '',
+                    status TEXT NOT NULL DEFAULT 'выдан',
+                    created_at REAL NOT NULL,
+                    updated_at REAL NOT NULL,
+                    followup_due REAL,
+                    followup_sent INTEGER DEFAULT 0,
+                    order_kind TEXT DEFAULT 'sale',
+                    rental_id INTEGER
+                )
+                """
+            )
+            order_columns = {row["name"] for row in self._conn.execute("PRAGMA table_info(orders)")}
+            changed = False
+            for name, definition in _ORDER_EXTRA_COLUMNS.items():
+                if name not in order_columns:
+                    self._conn.execute(f"ALTER TABLE orders ADD COLUMN {name} {definition}")
+                    changed = True
+            self._conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS rentals (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    order_id TEXT UNIQUE NOT NULL,
+                    account_id INTEGER,
+                    lot_key TEXT NOT NULL DEFAULT '',
+                    buyer TEXT DEFAULT '',
+                    chat_id TEXT DEFAULT '',
+                    duration_minutes INTEGER NOT NULL DEFAULT 0,
+                    started_at REAL NOT NULL,
+                    ends_at REAL NOT NULL,
+                    ended_at REAL,
+                    status TEXT NOT NULL DEFAULT 'активна',
+                    reminders_sent TEXT DEFAULT '',
+                    created_at REAL NOT NULL,
+                    updated_at REAL NOT NULL
+                )
+                """
+            )
+            self._conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS review_log (
+                    order_id TEXT PRIMARY KEY,
+                    replied_at REAL,
+                    bonus_given_at REAL,
+                    stars INTEGER,
+                    review_text TEXT DEFAULT '',
+                    created_at REAL NOT NULL,
+                    updated_at REAL NOT NULL
+                )
+                """
+            )
+            self._conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS chat_state (
+                    chat_id TEXT PRIMARY KEY,
+                    last_auto_reply_at REAL NOT NULL DEFAULT 0,
+                    updated_at REAL
+                )
+                """
+            )
+            if changed:
+                self._conn.commit()
+            self._conn.commit()
+
+    # ---------- Шифрование полей ----------
+    @staticmethod
+    def _encrypt_fields(values: dict) -> dict:
+        result = dict(values)
+        for field in _SENSITIVE_ACCOUNT_FIELDS:
+            value = result.get(field)
+            if isinstance(value, str) and value:
+                try:
+                    result[field] = secrets_mod.protect(value)
+                except Exception:  # noqa: BLE001
+                    result[field] = value
+        return result
+
+    @staticmethod
+    def _decrypt_row(row) -> dict:
+        item = dict(row)
+        for field in _SENSITIVE_ACCOUNT_FIELDS:
+            value = item.get(field)
+            if isinstance(value, str) and value and secrets_mod.is_protected(value):
+                try:
+                    item[field] = secrets_mod.unprotect(value)
+                except Exception:  # noqa: BLE001
+                    item[field] = ""
+        for field in _ACCOUNT_EXTRA_COLUMNS:
+            if field not in item:
+                item[field] = None if field.endswith("_at") else ""
+        return item
+
+    @staticmethod
+    def _normalize_row(row) -> tuple:
+        if isinstance(row, (list, tuple)):
+            cells = list(row)
+        else:
+            cells = [row]
+        cells = [("" if c is None else str(c)) for c in cells]
+        if len(cells) < 2:
+            return ("", "", "", "", "", "", "")
+        cells = cells + [""] * (7 - len(cells))
+        return (cells[0].strip(), cells[1], cells[2].strip(), cells[3].strip(),
+                cells[4], cells[5], cells[6].strip())
+
+    # ---------- Аккаунты ----------
+    def add(self, lot_key: str, login: str, password: str,
+            steam_guard: str = "", note: str = "", email: str = "",
+            email_password: str = "", backup_codes: str = "", region: str = "",
+            identity_secret: str = "") -> int:
+        encrypted = self._encrypt_fields({
+            "password": password, "steam_guard": (steam_guard or "").strip(),
+            "email_password": email_password, "backup_codes": backup_codes,
+            "identity_secret": (identity_secret or "").strip(),
+        })
+        now = time.time()
+        with self._lock:
+            cur = self._conn.execute(
+                "INSERT INTO accounts (lot_key, login, password, steam_guard, note, status, created_at,"
+                " email, email_password, backup_codes, region, identity_secret, updated_at)"
+                " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (lot_key.strip(), login.strip(), encrypted["password"],
+                 encrypted["steam_guard"], note or "", STATUS_FREE, now,
+                 (email or "").strip(), encrypted["email_password"],
+                 encrypted["backup_codes"], (region or "").strip(),
+                 encrypted["identity_secret"], now),
+            )
+            self._conn.commit()
+            return cur.lastrowid
+
+    def add_many(self, lot_key: str, rows, note: str = "") -> int:
+        """Добавляет список записей (3 или 7 полей). Возвращает количество."""
+        count = 0
+        for row in rows:
+            login, password, secret, email, email_password, backup_codes, region = self._normalize_row(row)
+            if not login or not password:
+                continue
+            self.add(lot_key, login, password, secret, note, email, email_password, backup_codes, region)
+            count += 1
+        return count
+
+    def add_many_unique(self, lot_key: str, rows, note: str = "") -> tuple[int, int]:
+        """Добавляет записи, пропуская дубли по логину внутри лота. Возвращает (добавлено, пропущено)."""
+        added = 0
+        skipped = 0
+        with self._lock:
+            existing = {
+                row["login"].strip().lower()
+                for row in self._conn.execute(
+                    "SELECT login FROM accounts WHERE lower(lot_key) = lower(?)", (lot_key.strip(),))
+            }
+            for row in rows:
+                login, password, secret, email, email_password, backup_codes, region = self._normalize_row(row)
+                if not login or not password:
+                    skipped += 1
+                    continue
+                key = login.lower()
+                if key in existing:
+                    skipped += 1
+                    continue
+                self.add(lot_key, login, password, secret, note, email, email_password, backup_codes, region)
+                existing.add(key)
+                added += 1
+        return added, skipped
+
+    def login_exists(self, lot_key: str, login: str) -> bool:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT 1 FROM accounts WHERE lower(lot_key) = lower(?) AND lower(login) = lower(?) LIMIT 1",
+                (lot_key.strip(), login.strip()),
+            ).fetchone()
+        return row is not None
+
+    def get_account(self, account_id: int) -> dict | None:
+        with self._lock:
+            row = self._conn.execute("SELECT * FROM accounts WHERE id = ?", (int(account_id),)).fetchone()
+        return self._decrypt_row(row) if row is not None else None
+
+    def update_account(self, account_id: int, **fields) -> bool:
+        """Обновляет поля аккаунта. Пароли и секреты шифруются."""
+        allowed = {k: v for k, v in fields.items() if k in _ACCOUNT_EDITABLE_FIELDS}
+        if not allowed:
+            return False
+        encrypted = self._encrypt_fields(allowed)
+        encrypted["updated_at"] = time.time()
+        assignments = ", ".join(f"{key} = ?" for key in encrypted)
+        with self._lock:
+            cur = self._conn.execute(
+                f"UPDATE accounts SET {assignments} WHERE id = ?",
+                [*encrypted.values(), int(account_id)],
+            )
+            self._conn.commit()
+            return cur.rowcount > 0
+
+    def set_check_result(self, account_id: int, ok: bool, message: str,
+                         checked_at: float | None = None):
+        ts = time.time() if checked_at is None else checked_at
+        with self._lock:
+            self._conn.execute(
+                "UPDATE accounts SET last_check_at = ?, last_check_ok = ?, last_check_message = ?,"
+                " updated_at = ? WHERE id = ?",
+                (ts, 1 if ok else 0, str(message or ""), ts, int(account_id)),
+            )
+            self._conn.commit()
+
+    def all(self, query: str = "") -> list[dict]:
+        with self._lock:
+            rows = self._conn.execute("SELECT * FROM accounts ORDER BY id").fetchall()
+        items = [self._decrypt_row(r) for r in rows]
+        if query:
+            q = query.lower()
+            items = [i for i in items if q in i["login"].lower() or q in i["lot_key"].lower()
+                     or q in i["note"].lower() or q in i["status"].lower()
+                     or q in (i.get("email") or "").lower()]
+        return items
+
+    def delete(self, account_id: int):
+        with self._lock:
+            self._conn.execute("DELETE FROM accounts WHERE id = ?", (account_id,))
+            self._conn.commit()
+
+    def delete_by_status(self, status: str) -> int:
+        with self._lock:
+            cur = self._conn.execute("DELETE FROM accounts WHERE status = ?", (status,))
+            self._conn.commit()
+            return cur.rowcount
+
+    def delete_sold(self) -> int:
+        return self.delete_by_status(STATUS_SOLD)
+
+    def set_status(self, account_id: int, status: str):
+        now = time.time()
+        with self._lock:
+            if status == STATUS_SOLD:
+                self._conn.execute(
+                    "UPDATE accounts SET status = ?, sold_at = ?, updated_at = ? WHERE id = ?",
+                    (status, now, now, account_id))
+            elif status == STATUS_FREE:
+                self._conn.execute(
+                    "UPDATE accounts SET status = ?, reserved_at = NULL, sold_at = NULL,"
+                    " updated_at = ? WHERE id = ?",
+                    (status, now, account_id))
+            elif status == STATUS_RESERVED:
+                self._conn.execute(
+                    "UPDATE accounts SET status = ?, reserved_at = ?, updated_at = ? WHERE id = ?",
+                    (status, now, now, account_id))
+            else:
+                self._conn.execute(
+                    "UPDATE accounts SET status = ?, updated_at = ? WHERE id = ?",
+                    (status, now, account_id))
+            self._conn.commit()
+
+    @staticmethod
+    def _pick_free(rows, order_text: str = "", lot_id=None):
+        lot_str = str(lot_id).strip().lower() if lot_id not in (None, "") else ""
+        text = (order_text or "").lower()
+        if lot_str:
+            for acc in rows:
+                if acc["lot_key"].strip().lower() == lot_str:
+                    return acc
+        if text:
+            for acc in rows:
+                key = acc["lot_key"].strip().lower()
+                if key and key in text:
+                    return acc
+        return None
+
+    def find_free_for_order(self, order_text: str = "", lot_id=None) -> dict | None:
+        """Подбирает свободный аккаунт по ID лота или части названия/описания заказа."""
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM accounts WHERE status = ? ORDER BY id", (STATUS_FREE,)).fetchall()
+        picked = self._pick_free(rows, order_text, lot_id)
+        return self._decrypt_row(picked) if picked is not None else None
+
+    def reserve_free_for_order(self, order_text: str = "", lot_id=None) -> dict | None:
+        """Атомарно занимает свободный аккаунт (статус «резерв») и возвращает его."""
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM accounts WHERE status = ? ORDER BY id", (STATUS_FREE,)).fetchall()
+            picked = self._pick_free(rows, order_text, lot_id)
+            if picked is None:
+                return None
+            self._conn.execute(
+                "UPDATE accounts SET status = ?, reserved_at = ?, updated_at = ? WHERE id = ? AND status = ?",
+                (STATUS_RESERVED, time.time(), time.time(), picked["id"], STATUS_FREE),
+            )
+            self._conn.commit()
+            row = self._conn.execute("SELECT * FROM accounts WHERE id = ?", (picked["id"],)).fetchone()
+        return self._decrypt_row(row) if row is not None else None
+
+    def count_free(self, lot_key: str) -> int:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT COUNT(*) AS c FROM accounts WHERE status = ? AND lower(lot_key) = lower(?)",
+                (STATUS_FREE, str(lot_key))).fetchone()
+        return int(row["c"]) if row else 0
+
+    def stock_counts(self) -> list[dict]:
+        """Остатки по каждому ключу лота."""
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT lot_key, status, COUNT(*) AS c FROM accounts GROUP BY lot_key, status ORDER BY lot_key"
+            ).fetchall()
+        lots: dict[str, dict] = {}
+        for row in rows:
+            lot = lots.setdefault(row["lot_key"], {
+                "lot_key": row["lot_key"], "free": 0, "reserved": 0,
+                "sold": 0, "refunded": 0, "rented": 0, "check": 0,
+                "problem": 0, "total": 0,
+            })
+            status = row["status"]
+            count = int(row["c"])
+            lot["total"] += count
+            if status == STATUS_FREE:
+                lot["free"] += count
+            elif status == STATUS_RESERVED:
+                lot["reserved"] += count
+            elif status == STATUS_SOLD:
+                lot["sold"] += count
+            elif status == STATUS_REFUNDED:
+                lot["refunded"] += count
+            elif status == STATUS_RENTED:
+                lot["rented"] += count
+            elif status == STATUS_CHECK:
+                lot["check"] += count
+            elif status == STATUS_PROBLEM:
+                lot["problem"] += count
+        return sorted(lots.values(), key=lambda x: x["lot_key"].lower())
+
+    # ---------- Заказы ----------
+    def get_order(self, order_id: str) -> dict | None:
+        order_id = str(order_id).strip().lstrip("#")
+        with self._lock:
+            row = self._conn.execute("SELECT * FROM orders WHERE order_id = ?", (order_id,)).fetchone()
+        return dict(row) if row is not None else None
+
+    def upsert_order(self, order_id: str, **fields) -> dict:
+        order_id = str(order_id).strip().lstrip("#")
+        now = time.time()
+        values = {k: v for k, v in fields.items() if k in _ORDER_FIELDS}
+        with self._lock:
+            existing = self._conn.execute("SELECT id FROM orders WHERE order_id = ?", (order_id,)).fetchone()
+            if existing:
+                values["updated_at"] = now
+                if values:
+                    assignments = ", ".join(f"{key} = ?" for key in values)
+                    self._conn.execute(
+                        f"UPDATE orders SET {assignments} WHERE order_id = ?",
+                        [*values.values(), order_id],
+                    )
+            else:
+                values.setdefault("status", ORDER_DELIVERED)
+                values.setdefault("created_at", now)
+                values.setdefault("order_kind", "sale")
+                values["updated_at"] = now
+                columns = ", ".join(["order_id", *values.keys()])
+                placeholders = ", ".join(["?"] * (len(values) + 1))
+                self._conn.execute(
+                    f"INSERT INTO orders ({columns}) VALUES ({placeholders})",
+                    [order_id, *values.values()],
+                )
+            self._conn.commit()
+            row = self._conn.execute("SELECT * FROM orders WHERE order_id = ?", (order_id,)).fetchone()
+        return dict(row) if row is not None else {}
+
+    def list_orders(self, limit: int = 200) -> list[dict]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM orders ORDER BY created_at DESC, id DESC LIMIT ?", (int(limit),)
+            ).fetchall()
+        return [dict(r) for r in rows]
+
+    def mark_refund(self, order_id: str) -> dict | None:
+        """Помечает заказ, аренду и выданный аккаунт как «возврат»."""
+        order_id = str(order_id).strip().lstrip("#")
+        now = time.time()
+        with self._lock:
+            rental = self.get_rental_by_order(order_id)
+            rental_updated = False
+            if rental and rental["status"] == RENTAL_ACTIVE:
+                self._conn.execute(
+                    "UPDATE rentals SET status = ?, ended_at = ?, updated_at = ? WHERE id = ?",
+                    (RENTAL_REFUNDED, now, now, rental["id"]),
+                )
+                rental_updated = True
+                if rental.get("account_id"):
+                    self._conn.execute(
+                        "UPDATE accounts SET status = ?, updated_at = ? WHERE id = ? AND status IN (?, ?, ?)",
+                        (STATUS_REFUNDED, now, rental["account_id"],
+                         STATUS_RENTED, STATUS_CHECK, STATUS_PROBLEM),
+                    )
+            row = self._conn.execute("SELECT * FROM orders WHERE order_id = ?", (order_id,)).fetchone()
+            if row is None:
+                if rental_updated:
+                    self._conn.commit()
+                    return {
+                        "order_id": order_id, "status": ORDER_REFUNDED,
+                        "lot_key": rental.get("lot_key", ""),
+                        "account_login": rental.get("account_login", ""),
+                        "account_id": rental.get("account_id"),
+                        "order_kind": "rent",
+                    }
+                return None
+            order = dict(row)
+            if order["status"] != ORDER_REFUNDED:
+                self._conn.execute(
+                    "UPDATE orders SET status = ?, updated_at = ? WHERE order_id = ?",
+                    (ORDER_REFUNDED, now, order_id),
+                )
+                if order.get("account_id") and order.get("order_kind") != "rent":
+                    self._conn.execute(
+                        "UPDATE accounts SET status = ?, updated_at = ? WHERE id = ? AND status = ?",
+                        (STATUS_REFUNDED, now, order["account_id"], STATUS_SOLD),
+                    )
+                self._conn.commit()
+            updated = self._conn.execute("SELECT * FROM orders WHERE order_id = ?", (order_id,)).fetchone()
+        return dict(updated) if updated is not None else None
+
+    def pending_followups(self, now: float | None = None) -> list[dict]:
+        now = time.time() if now is None else now
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM orders WHERE status = ? AND followup_due IS NOT NULL"
+                " AND followup_sent = 0 AND followup_due <= ? AND chat_id != ''"
+                " ORDER BY followup_due", (ORDER_DELIVERED, now),
+            ).fetchall()
+        return [dict(r) for r in rows]
+
+    def mark_followup_sent(self, order_id: str):
+        order_id = str(order_id).strip().lstrip("#")
+        with self._lock:
+            self._conn.execute(
+                "UPDATE orders SET followup_sent = 1, updated_at = ? WHERE order_id = ?",
+                (time.time(), order_id),
+            )
+            self._conn.commit()
+
+    def stats(self, now: float | None = None) -> dict:
+        """Статистика продаж и аренды: за сегодня и всего."""
+        now = time.time() if now is None else now
+        today_start = datetime.fromtimestamp(now).replace(
+            hour=0, minute=0, second=0, microsecond=0).timestamp()
+        with self._lock:
+            today = self._conn.execute(
+                "SELECT COUNT(*) AS c, COALESCE(SUM(price), 0) AS s FROM orders"
+                " WHERE status = ? AND created_at >= ?", (ORDER_DELIVERED, today_start),
+            ).fetchone()
+            total = self._conn.execute(
+                "SELECT COUNT(*) AS c, COALESCE(SUM(price), 0) AS s FROM orders WHERE status = ?",
+                (ORDER_DELIVERED,),
+            ).fetchone()
+            today_sale = self._conn.execute(
+                "SELECT COUNT(*) AS c, COALESCE(SUM(price), 0) AS s FROM orders"
+                " WHERE status = ? AND created_at >= ? AND COALESCE(order_kind, 'sale') != 'rent'",
+                (ORDER_DELIVERED, today_start),
+            ).fetchone()
+            today_rent = self._conn.execute(
+                "SELECT COUNT(*) AS c, COALESCE(SUM(price), 0) AS s FROM orders"
+                " WHERE status = ? AND created_at >= ? AND order_kind = 'rent'",
+                (ORDER_DELIVERED, today_start),
+            ).fetchone()
+            total_sale = self._conn.execute(
+                "SELECT COUNT(*) AS c, COALESCE(SUM(price), 0) AS s FROM orders"
+                " WHERE status = ? AND COALESCE(order_kind, 'sale') != 'rent'", (ORDER_DELIVERED,),
+            ).fetchone()
+            total_rent = self._conn.execute(
+                "SELECT COUNT(*) AS c, COALESCE(SUM(price), 0) AS s FROM orders"
+                " WHERE status = ? AND order_kind = 'rent'", (ORDER_DELIVERED,),
+            ).fetchone()
+            by_lot_rows = self._conn.execute(
+                "SELECT lot_key, COUNT(*) AS c, COALESCE(SUM(price), 0) AS s FROM orders"
+                " WHERE status = ? GROUP BY lot_key ORDER BY c DESC", (ORDER_DELIVERED,),
+            ).fetchall()
+        return {
+            "today_count": int(today["c"]),
+            "today_revenue": float(today["s"] or 0),
+            "total_count": int(total["c"]),
+            "total_revenue": float(total["s"] or 0),
+            "today_sales_count": int(today_sale["c"]),
+            "today_sales_revenue": float(today_sale["s"] or 0),
+            "today_rent_count": int(today_rent["c"]),
+            "today_rent_revenue": float(today_rent["s"] or 0),
+            "total_sales_count": int(total_sale["c"]),
+            "total_sales_revenue": float(total_sale["s"] or 0),
+            "total_rent_count": int(total_rent["c"]),
+            "total_rent_revenue": float(total_rent["s"] or 0),
+            "by_lot": [{"lot_key": r["lot_key"], "count": int(r["c"]),
+                        "revenue": float(r["s"] or 0)} for r in by_lot_rows],
+        }
+
+    # ---------- Аренды ----------
+    def create_rental(self, order_id: str, account_id: int, lot_key: str,
+                      buyer: str, chat_id, duration_minutes: int,
+                      started_at: float, ends_at: float) -> dict:
+        order_id = str(order_id).strip().lstrip("#")
+        now = time.time()
+        with self._lock:
+            self._conn.execute(
+                "INSERT INTO rentals (order_id, account_id, lot_key, buyer, chat_id,"
+                " duration_minutes, started_at, ends_at, status, created_at, updated_at)"
+                " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (order_id, int(account_id), str(lot_key or ""), str(buyer or ""),
+                 str(chat_id or ""), int(duration_minutes), started_at, ends_at,
+                 RENTAL_ACTIVE, now, now),
+            )
+            self._conn.commit()
+        return self.get_rental_by_order(order_id) or {}
+
+    @staticmethod
+    def _rental_row(row) -> dict:
+        return dict(row) if row is not None else None
+
+    def get_rental(self, rental_id: int) -> dict | None:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT r.*, a.login AS account_login, a.status AS account_status"
+                " FROM rentals r LEFT JOIN accounts a ON a.id = r.account_id WHERE r.id = ?",
+                (int(rental_id),),
+            ).fetchone()
+        return self._rental_row(row)
+
+    def get_rental_by_order(self, order_id: str) -> dict | None:
+        order_id = str(order_id).strip().lstrip("#")
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT r.*, a.login AS account_login, a.status AS account_status"
+                " FROM rentals r LEFT JOIN accounts a ON a.id = r.account_id WHERE r.order_id = ?",
+                (order_id,),
+            ).fetchone()
+        return self._rental_row(row)
+
+    def list_rentals(self, limit: int = 200, active_only: bool = False) -> list[dict]:
+        with self._lock:
+            if active_only:
+                rows = self._conn.execute(
+                    "SELECT r.*, a.login AS account_login, a.status AS account_status"
+                    " FROM rentals r LEFT JOIN accounts a ON a.id = r.account_id"
+                    " WHERE r.status = ? ORDER BY r.ends_at", (RENTAL_ACTIVE,),
+                ).fetchall()
+            else:
+                rows = self._conn.execute(
+                    "SELECT r.*, a.login AS account_login, a.status AS account_status"
+                    " FROM rentals r LEFT JOIN accounts a ON a.id = r.account_id"
+                    " ORDER BY CASE WHEN r.status = ? THEN 0 ELSE 1 END, r.ends_at DESC LIMIT ?",
+                    (RENTAL_ACTIVE, int(limit)),
+                ).fetchall()
+        return [dict(r) for r in rows]
+
+    def active_rentals(self) -> list[dict]:
+        return self.list_rentals(active_only=True)
+
+    def active_rental_for_buyer_lot(self, buyer: str, lot_key: str) -> dict | None:
+        if not buyer:
+            return None
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT r.*, a.login AS account_login, a.status AS account_status"
+                " FROM rentals r LEFT JOIN accounts a ON a.id = r.account_id"
+                " WHERE lower(r.buyer) = lower(?) AND lower(r.lot_key) = lower(?) AND r.status = ?"
+                " ORDER BY r.ends_at DESC LIMIT 1",
+                (str(buyer).strip(), str(lot_key).strip(), RENTAL_ACTIVE),
+            ).fetchone()
+        return self._rental_row(row)
+
+    def active_rental_for_account(self, account_id: int) -> dict | None:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT r.*, a.login AS account_login, a.status AS account_status"
+                " FROM rentals r LEFT JOIN accounts a ON a.id = r.account_id"
+                " WHERE r.account_id = ? AND r.status = ? ORDER BY r.ends_at DESC LIMIT 1",
+                (int(account_id), RENTAL_ACTIVE),
+            ).fetchone()
+        return self._rental_row(row)
+
+    def latest_rental_by_chat(self, chat_id) -> dict | None:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT r.*, a.login AS account_login, a.status AS account_status"
+                " FROM rentals r LEFT JOIN accounts a ON a.id = r.account_id"
+                " WHERE r.chat_id = ? ORDER BY r.started_at DESC LIMIT 1",
+                (str(chat_id),),
+            ).fetchone()
+        return self._rental_row(row)
+
+    def extend_rental(self, rental_id: int, new_ends_at: float) -> dict | None:
+        now = time.time()
+        with self._lock:
+            self._conn.execute(
+                "UPDATE rentals SET ends_at = ?, reminders_sent = '', updated_at = ? WHERE id = ?",
+                (new_ends_at, now, int(rental_id)),
+            )
+            self._conn.commit()
+        return self.get_rental(rental_id)
+
+    def set_rental_status(self, rental_id: int, status: str, ended_at: float | None = None) -> dict | None:
+        now = time.time()
+        with self._lock:
+            if ended_at is not None:
+                self._conn.execute(
+                    "UPDATE rentals SET status = ?, ended_at = ?, updated_at = ? WHERE id = ?",
+                    (status, ended_at, now, int(rental_id)),
+                )
+            else:
+                self._conn.execute(
+                    "UPDATE rentals SET status = ?, updated_at = ? WHERE id = ?",
+                    (status, now, int(rental_id)),
+                )
+            self._conn.commit()
+        return self.get_rental(rental_id)
+
+    def mark_rental_reminder(self, rental_id: int, lead_minutes: int):
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT reminders_sent FROM rentals WHERE id = ?", (int(rental_id),)).fetchone()
+            if row is None:
+                return
+            sent = {x for x in str(row["reminders_sent"] or "").split(",") if x.strip()}
+            sent.add(str(int(lead_minutes)))
+            self._conn.execute(
+                "UPDATE rentals SET reminders_sent = ?, updated_at = ? WHERE id = ?",
+                (",".join(sorted(sent, key=lambda v: int(v), reverse=True)), time.time(), int(rental_id)),
+            )
+            self._conn.commit()
+
+    def reset_rental_reminders(self, rental_id: int):
+        with self._lock:
+            self._conn.execute(
+                "UPDATE rentals SET reminders_sent = '', updated_at = ? WHERE id = ?",
+                (time.time(), int(rental_id)),
+            )
+            self._conn.commit()
+
+    # ---------- Журнал отзывов ----------
+    def get_review_log(self, order_id: str) -> dict | None:
+        order_id = str(order_id).strip().lstrip("#")
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM review_log WHERE order_id = ?", (order_id,)).fetchone()
+        return dict(row) if row is not None else None
+
+    def record_review_reply(self, order_id: str, stars, review_text: str = "",
+                            now: float | None = None):
+        order_id = str(order_id).strip().lstrip("#")
+        now = time.time() if now is None else now
+        with self._lock:
+            self._conn.execute(
+                "INSERT INTO review_log (order_id, replied_at, stars, review_text, created_at, updated_at)"
+                " VALUES (?, ?, ?, ?, ?, ?)"
+                " ON CONFLICT(order_id) DO UPDATE SET replied_at = excluded.replied_at,"
+                " stars = excluded.stars, review_text = excluded.review_text, updated_at = excluded.updated_at",
+                (order_id, now, stars, str(review_text or ""), now, now),
+            )
+            self._conn.commit()
+
+    def record_review_bonus(self, order_id: str, stars=None, review_text: str = "",
+                            now: float | None = None):
+        order_id = str(order_id).strip().lstrip("#")
+        now = time.time() if now is None else now
+        with self._lock:
+            self._conn.execute(
+                "INSERT INTO review_log (order_id, bonus_given_at, stars, review_text, created_at, updated_at)"
+                " VALUES (?, ?, ?, ?, ?, ?)"
+                " ON CONFLICT(order_id) DO UPDATE SET bonus_given_at = excluded.bonus_given_at,"
+                " stars = excluded.stars, review_text = excluded.review_text, updated_at = excluded.updated_at",
+                (order_id, now, stars, str(review_text or ""), now, now),
+            )
+            self._conn.commit()
+
+    # ---------- Состояние чатов (кулдаун автоответов) ----------
+    def last_auto_reply_at(self, chat_id) -> float:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT last_auto_reply_at FROM chat_state WHERE chat_id = ?", (str(chat_id),)
+            ).fetchone()
+        return float(row["last_auto_reply_at"]) if row else 0.0
+
+    def mark_auto_reply(self, chat_id, timestamp: float | None = None):
+        ts = time.time() if timestamp is None else timestamp
+        with self._lock:
+            self._conn.execute(
+                "INSERT INTO chat_state (chat_id, last_auto_reply_at, updated_at) VALUES (?, ?, ?)"
+                " ON CONFLICT(chat_id) DO UPDATE SET last_auto_reply_at = excluded.last_auto_reply_at,"
+                " updated_at = excluded.updated_at",
+                (str(chat_id), ts, time.time()),
+            )
+            self._conn.commit()
+
+    def close(self):
+        with self._lock:
+            self._conn.close()
