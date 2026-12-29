@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""FunPay 1.4.1 beta — приложение для автоматизации продаж на FunPay.
+"""FunPay 1.4.2 beta — приложение для автоматизации продаж на FunPay.
 
 Запуск: FunPay.exe (собранная версия), python app.py или start.bat. Интерфейс на
 русском, данные хранятся локально в папке data рядом с приложением. Золотой
@@ -1312,7 +1312,7 @@ class FunPayBotApp(tk.Tk):
         win.configure(bg=theme.BG)
         win.transient(self)
         win.resizable(False, False)
-        win.geometry("580x430")
+        win.geometry("580x470")
         win.bind("<Escape>", lambda _event: win.destroy())
         body = ttk.Frame(win, padding=14)
         body.pack(fill=tk.BOTH, expand=True)
@@ -1343,10 +1343,11 @@ class FunPayBotApp(tk.Tk):
         amount_var = tk.StringVar()
         ent_amount = ttk.Entry(form, textvariable=amount_var, width=20)
         ent_amount.grid(row=2, column=1, sticky="w", padx=6, pady=4)
-        ttk.Label(form, text="Адрес кошелька:").grid(row=3, column=0, sticky="w", pady=4)
+        ttk.Label(form, text="Адрес кошелька:").grid(row=3, column=0, columnspan=2,
+                                                      sticky="w", pady=(4, 0))
         address_var = tk.StringVar()
         ent_address = ttk.Entry(form, textvariable=address_var, width=52)
-        ent_address.grid(row=3, column=0, columnspan=2, sticky="we", pady=4)
+        ent_address.grid(row=4, column=0, columnspan=2, sticky="we", pady=4)
         ttk.Label(
             body,
             text="Вывод выполняется через FunPay. Проверьте валюту, кошелёк и адрес: "
@@ -1361,7 +1362,7 @@ class FunPayBotApp(tk.Tk):
         balance_btn.pack(side=tk.LEFT)
         withdraw_btn.pack(side=tk.LEFT, padx=8)
         close_btn.pack(side=tk.RIGHT)
-        state = {"available": {}, "closed": False}
+        state = {"available": {}, "closed": False, "lot_id": None}
 
         def set_busy(busy, text="Вывести"):
             btn_state = tk.DISABLED if busy else tk.NORMAL
@@ -1380,14 +1381,15 @@ class FunPayBotApp(tk.Tk):
                     account_obj = Account(token).get()
                     name = (getattr(account_obj, "username", "")
                             or getattr(account_obj, "nickname", "") or "")
-                    balance = account_obj.get_balance()
+                    balance, lot_id = withdrawal_mod.get_balance_with_fallback(
+                        account_obj, state.get("lot_id"))
                     text = withdrawal_mod.format_balance(balance)
                     available = {
                         code: withdrawal_mod.available_for(balance, code)
                         for code in withdrawal_mod.CURRENCY_LABELS
                     }
                     self._withdraw_results.put(
-                        ("balance", "ok", (text, available, name), ""))
+                        ("balance", "ok", (text, available, name, lot_id), ""))
                 except Exception as exc:  # noqa: BLE001
                     self._withdraw_results.put(
                         ("balance", "err", None, str(exc)))
@@ -1462,9 +1464,10 @@ class FunPayBotApp(tk.Tk):
                     break
                 if action == "balance":
                     if status == "ok":
-                        text, available, name = payload
+                        text, available, name, lot_id = payload
                         balance_var.set(f"Баланс: {text}")
                         state["available"] = available
+                        state["lot_id"] = lot_id
                         if name:
                             self._set_funpay_account(name)
                             account_var.set(self._funpay_account_label())
@@ -1918,7 +1921,9 @@ class FunPayBotApp(tk.Tk):
                  "в processed, ошибочные — в error.",
             foreground=theme.MUTED, wraplength=820, justify=tk.LEFT,
         ).grid(row=2, column=0, columnspan=2, sticky="w", pady=6)
-        ttk.Checkbutton(tab_import, text="Сворачивать окно в трей при сворачивании",
+        ttk.Checkbutton(tab_import,
+                        text="Добавлять значок в трей при сворачивании "
+                             "(окно остаётся в панели задач и Alt-Tab)",
                         variable=self.s_minimize_tray).grid(row=3, column=0, columnspan=2, sticky="w", pady=4)
         ttk.Checkbutton(tab_import, text="Запускать вместе с Windows",
                         variable=self.s_autostart).grid(row=4, column=0, columnspan=2, sticky="w", pady=4)
@@ -2667,10 +2672,21 @@ class FunPayBotApp(tk.Tk):
         self._handling_unmap = False
         try:
             self.deiconify()
+            try:
+                if self.state() == "iconic":
+                    self.state("normal")
+            except Exception:  # noqa: BLE001
+                pass
             self.lift()
             self.focus_force()
         except Exception:  # noqa: BLE001
             pass
+
+    def _minimize_to_tray(self) -> bool:
+        """Создаёт значок в трее при сворачивании, но не убирает окно с панели задач."""
+        if not bool(self.settings.get("minimize_to_tray")):
+            return False
+        return self._setup_tray()
 
     def report_callback_exception(self, exc_type, exc_value, exc_tb):
         append_error_log("".join(traceback.format_exception(exc_type, exc_value, exc_tb)))
@@ -2681,7 +2697,7 @@ class FunPayBotApp(tk.Tk):
 
     def _on_window_close(self):
         # Закрытие окна (крестик) всегда полностью завершает приложение.
-        # В трей приложение сворачивается только кнопкой сворачивания.
+        # При сворачивании окно остаётся в панели задач и Alt-Tab.
         if not self._force_exit:
             active_rentals = 0
             try:
@@ -2704,8 +2720,6 @@ class FunPayBotApp(tk.Tk):
     def _on_window_unmap(self, event):
         if event.widget is not self or self._force_exit or self._handling_unmap:
             return
-        if not bool(self.settings.get("minimize_to_tray")):
-            return
         try:
             if self.state() != "iconic":
                 return
@@ -2713,12 +2727,9 @@ class FunPayBotApp(tk.Tk):
             return
         self._handling_unmap = True
         try:
-            if self._setup_tray():
-                self.withdraw()
-                try:
-                    self._tray_icon.notify("FunPay свёрнут в трей и продолжает работу.", APP_TITLE)
-                except Exception:  # noqa: BLE001
-                    pass
+            # Не вызываем withdraw(): свёрнутое окно должно оставаться
+            # в панели задач и Alt-Tab. Трей-значок лишь дополнительный способ вернуть окно.
+            self._minimize_to_tray()
         finally:
             try:
                 self.after(200, self._reset_unmap_flag)

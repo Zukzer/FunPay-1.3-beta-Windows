@@ -86,3 +86,90 @@ def format_balance(balance) -> str:
         if total or available:
             parts.append(f"{code}: всего {total:.2f}, доступно к выводу {available:.2f}")
     return " | ".join(parts) if parts else "Баланс пуст"
+
+
+def _safe_lot_id(value):
+    try:
+        lot_id = int(str(value).strip())
+    except (TypeError, ValueError):
+        return None
+    return lot_id if lot_id > 0 else None
+
+
+def get_balance_with_fallback(account, preferred_lot_id=None):
+    """Получает баланс FunPay, подбирая существующий ID лота.
+
+    В FunPayAPI 1.1.0 get_balance() по умолчанию использует устаревший ID лота
+    18853876, который теперь отдаёт 404. Сначала пробуем сохранённый ID, затем
+    лоты из профиля пользователя и публичные лоты из доступных подкатегорий.
+    Возвращает (Balance, использованный_lot_id) либо выбрасывает RuntimeError.
+    """
+    tried = set()
+    errors = []
+
+    def try_lot(lot_id):
+        if not lot_id or lot_id in tried:
+            return None
+        tried.add(lot_id)
+        try:
+            return account.get_balance(lot_id=lot_id)
+        except Exception as exc:  # noqa: BLE001
+            errors.append(exc)
+            return None
+
+    preferred = _safe_lot_id(preferred_lot_id)
+    if preferred:
+        balance = try_lot(preferred)
+        if balance is not None:
+            return balance, preferred
+
+    user_id = _safe_lot_id(getattr(account, "id", None))
+    if user_id:
+        try:
+            profile = account.get_user(user_id)
+            lots_getter = getattr(profile, "get_lots", None)
+            lots = lots_getter() if callable(lots_getter) else []
+            for lot in lots or []:
+                lot_id = _safe_lot_id(getattr(lot, "id", None))
+                balance = try_lot(lot_id)
+                if balance is not None:
+                    return balance, lot_id
+        except Exception as exc:  # noqa: BLE001
+            errors.append(exc)
+
+    try:
+        subcategories = account.get_sorted_subcategories() or {}
+        attempts = 0
+        for subcategory_type, mapping in subcategories.items():
+            if attempts >= 12:
+                break
+            for subcategory_id in list((mapping or {}).keys()):
+                if attempts >= 12:
+                    break
+                attempts += 1
+                try:
+                    lots = account.get_subcategory_public_lots(
+                        subcategory_type, subcategory_id) or []
+                except Exception as exc:  # noqa: BLE001
+                    errors.append(exc)
+                    continue
+                for lot in lots:
+                    lot_id = _safe_lot_id(getattr(lot, "id", None))
+                    balance = try_lot(lot_id)
+                    if balance is not None:
+                        return balance, lot_id
+                if lots:
+                    # В подкатегории есть лоты, но get_balance не сработал —
+                    # пробуем следующую подкатегорию.
+                    continue
+    except Exception as exc:  # noqa: BLE001
+        errors.append(exc)
+
+    last = str(errors[-1]) if errors else ""
+    if "404" in last:
+        raise RuntimeError(
+            "FunPay вернул 404 при запросе баланса. Не найден действующий лот "
+            "для проверки баланса — создайте или включите любой лот и повторите.")
+    if last:
+        raise RuntimeError(f"Не удалось получить баланс FunPay: {last}")
+    raise RuntimeError("Не удалось получить баланс FunPay: не найден действующий лот.")

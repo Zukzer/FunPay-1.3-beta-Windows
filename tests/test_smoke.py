@@ -20,7 +20,7 @@ class SmokeTests(unittest.TestCase):
         self.assertTrue(hasattr(settings, "Settings"))
         self.assertTrue(hasattr(storage, "AccountStorage"))
         self.assertTrue(hasattr(secrets, "protect"))
-        self.assertEqual(version.APP_VERSION, "1.4.1 beta")
+        self.assertEqual(version.APP_VERSION, "1.4.2 beta")
         self.assertEqual(os.path.abspath(app.BASE_DIR), os.path.abspath(BASE))
 
     def test_gui_constructs_and_closes(self):
@@ -55,7 +55,7 @@ class SmokeTests(unittest.TestCase):
 
             window = app.FunPayBotApp()
             window.update()
-            self.assertIn("1.4.1 beta", window.title())
+            self.assertIn("1.4.2 beta", window.title())
             tabs = [window.notebook.tab(t, "text") for t in window.notebook.tabs()]
             self.assertEqual(tabs, ["Аккаунты", "Аренды", "Заказы и статистика",
                                     "Настройки", "Журнал"])
@@ -184,6 +184,20 @@ class SmokeTests(unittest.TestCase):
             window._refresh_accounts()
             window._refresh_orders()
             window._refresh_rentals()
+            # Сворачивание оставляет окно в панели задач и Alt-Tab: withdraw() не вызывается
+            withdraw_calls = []
+            tray_calls = []
+            original_withdraw = window.withdraw
+            original_setup_tray = window._setup_tray
+            window.withdraw = lambda: withdraw_calls.append("withdraw")
+            window._setup_tray = lambda: tray_calls.append("tray") or True
+            window.settings.set("minimize_to_tray", True)
+            self.assertTrue(window._minimize_to_tray())
+            self.assertEqual(tray_calls, ["tray"])
+            self.assertEqual(withdraw_calls, [])
+            window.withdraw = original_withdraw
+            window._setup_tray = original_setup_tray
+
             # Закрытие окна крестиком всегда завершает приложение, даже если включён трей
             original_close = window.on_close
             closed = []

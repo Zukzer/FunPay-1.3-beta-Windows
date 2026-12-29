@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""Тесты новых возможностей FunPay 1.4.1 beta."""
+"""Тесты новых возможностей FunPay 1.4.2 beta."""
 import json
 import os
 import sqlite3
@@ -936,7 +936,7 @@ class EngineFeatureTests(unittest.TestCase):
                                   lot_key="55", created_at=now)
         self.assertIn("/stock", self.engine._handle_telegram_command("/help"))
         status_text = self.engine._handle_telegram_command("/status")
-        self.assertIn("FunPay 1.4.1 beta", status_text)
+        self.assertIn("FunPay 1.4.2 beta", status_text)
         self.assertIn("свободных аккаунтов: 1", status_text)
         stock_text = self.engine._handle_telegram_command("/stock")
         self.assertIn("55: свободно 1", stock_text)
