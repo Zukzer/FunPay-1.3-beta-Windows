@@ -20,7 +20,7 @@ class SmokeTests(unittest.TestCase):
         self.assertTrue(hasattr(settings, "Settings"))
         self.assertTrue(hasattr(storage, "AccountStorage"))
         self.assertTrue(hasattr(secrets, "protect"))
-        self.assertEqual(version.APP_VERSION, "1.4 beta")
+        self.assertEqual(version.APP_VERSION, "1.4.1 beta")
         self.assertEqual(os.path.abspath(app.BASE_DIR), os.path.abspath(BASE))
 
     def test_gui_constructs_and_closes(self):
@@ -55,10 +55,22 @@ class SmokeTests(unittest.TestCase):
 
             window = app.FunPayBotApp()
             window.update()
-            self.assertIn("1.4 beta", window.title())
+            self.assertIn("1.4.1 beta", window.title())
             tabs = [window.notebook.tab(t, "text") for t in window.notebook.tabs()]
             self.assertEqual(tabs, ["Аккаунты", "Аренды", "Заказы и статистика",
                                     "Настройки", "Журнал"])
+            self.assertEqual(app.theme.current_theme_id(), "light")
+            self.assertEqual(window.s_theme.get(), "Светлая")
+            self.assertIn("Светлая", window.btn_theme.cget("text"))
+            self.assertIn("Тема: Светлая", window.theme_toggle_var.get())
+            window._apply_theme("graphite")
+            self.assertEqual(app.theme.current_theme_id(), "graphite")
+            self.assertEqual(window.cget("bg"), app.theme.THEMES["graphite"]["bg"])
+            window.on_toggle_light_dark()
+            self.assertEqual(app.theme.current_theme_id(), "light")
+            self.assertEqual(window.settings.get("theme"), "light")
+            window._set_funpay_account("denis211de")
+            self.assertIn("denis211de", window.funpay_account_var.get())
 
             # При изменении размера тяжёлая вкладка «Аккаунты» временно прячется
             self.assertTrue(window.accounts_body.place_info())
@@ -85,6 +97,18 @@ class SmokeTests(unittest.TestCase):
             window._update_account_card()
             self.assertEqual(window.card_vars["sg"].get(), "нет")
             self.assertIn("gui_login", window.card_vars["login"].get())
+
+            # Настройки: сохранение не прячет вкладку за заглушкой «Изменение размера…»
+            window.notebook.select(window.tab_settings)
+            window.update()
+            self.assertTrue(window.settings_body.winfo_manager())
+            self.assertFalse(window.settings_resize_placeholder.winfo_manager())
+            window._on_settings_frame_configure(SimpleNamespace(
+                widget=window.tab_settings, width=window.tab_settings.winfo_width(),
+                height=window.tab_settings.winfo_height()))
+            window.update_idletasks()
+            self.assertTrue(window.settings_body.winfo_manager())
+            self.assertFalse(window.settings_resize_placeholder.winfo_manager())
 
             # Настройки: сохранение
             window.s_golden.set("key123")
@@ -128,10 +152,18 @@ class SmokeTests(unittest.TestCase):
             window.s_lolka_enabled.set(True)
             window.s_lolka_webhook_url.set(lolka_url)
             window.s_github_repo.set("Zukzer/FunPay-1.2-beta-Windows")
+            window.s_theme.set("Тёмная Zukzer")
             window.on_save_settings()
+            window.update_idletasks()
+            self.assertEqual(app.theme.current_theme_id(), "dark")
+            self.assertTrue(window.settings_body.winfo_manager())
+            self.assertFalse(window.settings_resize_placeholder.winfo_manager())
+            self.assertEqual(window.notebook.select(), str(window.tab_settings))
 
             saved = Settings(app.CONFIG_PATH)
             self.assertEqual(saved.get("golden_key"), "key123")
+            self.assertEqual(saved.get("theme"), "dark")
+            self.assertEqual(saved.get("funpay_account"), "")
             self.assertEqual(saved.get("poll_delay"), 5)
             self.assertEqual(saved.get("delivery_template"),
                              "Данные: {login}/{password}/{steam_guard}/{email}")

@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""FunPay 1.4 beta — приложение для автоматизации продаж на FunPay.
+"""FunPay 1.4.1 beta — приложение для автоматизации продаж на FunPay.
 
 Запуск: FunPay.exe (собранная версия), python app.py или start.bat. Интерфейс на
 русском, данные хранятся локально в папке data рядом с приложением. Золотой
@@ -30,7 +30,7 @@ from core.storage import (
     STATUS_RENTED, STATUS_CHECK, STATUS_PROBLEM,
     RENTAL_ACTIVE, RENTAL_RETURNED, RENTAL_EXPIRED, RENTAL_REFUNDED,
 )
-from core.logger import EventLog
+from core.logger import EventLog, archive_previous_log
 from core.importer import (
     parse_text_records, parse_csv_records_with_lot, read_text_file, export_csv,
     export_csv_safe, parse_mafile,
@@ -43,6 +43,7 @@ from core.notifications import validate_lolka_webhook_url, send_lolka_webhook
 from core import autostart as autostart_mod
 from core import updater as updater_mod
 from core import theme
+from core import withdrawal as withdrawal_mod
 
 DATA_DIR = os.path.join(BASE_DIR, "data")
 CONFIG_PATH = os.path.join(DATA_DIR, "config.json")
@@ -85,17 +86,19 @@ class FunPayBotApp(tk.Tk):
 
     def __init__(self):
         super().__init__()
-        theme.apply(self)
+        os.makedirs(DATA_DIR, exist_ok=True)
+        self.settings = Settings(CONFIG_PATH)
+        theme.apply(self, self.settings.get("theme") or "light")
         self.title(f"{APP_TITLE} — автоматизация продаж")
         self.geometry("1120x860")
         self.minsize(960, 700)
-        os.makedirs(DATA_DIR, exist_ok=True)
-        self.settings = Settings(CONFIG_PATH)
         self.storage = AccountStorage(DB_PATH)
+        archive_previous_log(LOG_PATH)
         self.log = EventLog(LOG_PATH)
         self.engine = FunPayEngine(self.settings, self.storage, self.log)
         self._ui_queue = queue.Queue()
         self._test_results = queue.Queue()
+        self._withdraw_results = queue.Queue()
         self._lolka_results = queue.Queue()
         self._update_results = queue.Queue()
         self._update_busy = False
@@ -113,6 +116,7 @@ class FunPayBotApp(tk.Tk):
         theme.style_text_widgets(self)
         self._refresh_accounts()
         self._load_settings_to_form()
+        self._refresh_funpay_account_label()
         self._refresh_orders()
         self._refresh_rentals()
         self.log.info(f"{APP_TITLE}: приложение запущено")
@@ -147,6 +151,24 @@ class FunPayBotApp(tk.Tk):
         except Exception:  # noqa: BLE001
             pass
 
+    # ---------- Привязанный аккаунт FunPay ----------
+    def _funpay_account_label(self) -> str:
+        name = str(self.settings.get("funpay_account") or "").strip()
+        return f"Привязан аккаунт: {name}" if name else "Привязан аккаунт: не проверен"
+
+    def _refresh_funpay_account_label(self):
+        if not hasattr(self, "funpay_account_var"):
+            return
+        text = self._funpay_account_label()
+        if self.funpay_account_var.get() != text:
+            self.funpay_account_var.set(text)
+
+    def _set_funpay_account(self, name):
+        name = str(name or "").strip()
+        if name and self.settings.get("funpay_account") != name:
+            self.settings.set("funpay_account", name)
+        self._refresh_funpay_account_label()
+
     # ---------- Верхняя панель ----------
     def _build_top(self):
         bar = ttk.Frame(self, style="Header.TFrame", padding=(16, 10))
@@ -156,8 +178,10 @@ class FunPayBotApp(tk.Tk):
         badge = tk.Canvas(brand, width=34, height=34, bg=theme.HEADER_BG,
                           highlightthickness=0)
         badge.create_rectangle(2, 2, 32, 32, fill=theme.ACCENT, outline="")
-        badge.create_text(17, 17, text="Z", fill="#04121d",
+        badge.create_text(17, 17, text="Z", fill=theme.ON_ACCENT,
                           font=(theme.FONT, 16, "bold"))
+        badge._theme_role = "brand_badge"
+        self.brand_badge = badge
         badge.pack(side=tk.LEFT, padx=(0, 8))
         ttk.Label(brand, text="FunPay", style="Brand.TLabel").pack(side=tk.LEFT)
         ttk.Label(brand, text=APP_VERSION, style="BrandAccent.TLabel").pack(
@@ -176,6 +200,40 @@ class FunPayBotApp(tk.Tk):
         self.btn_update = ttk.Button(bar, text="Обновления", command=self.on_check_updates,
                                      style="Ghost.TButton")
         self.btn_update.pack(side=tk.RIGHT, padx=6)
+        self.theme_toggle_var = tk.StringVar(value=self._theme_button_text())
+        self.btn_theme = ttk.Button(bar, textvariable=self.theme_toggle_var,
+                                    command=self.on_toggle_light_dark,
+                                    style="Ghost.TButton")
+        self.btn_theme.pack(side=tk.RIGHT, padx=6)
+
+    # ---------- Темы оформления ----------
+    def _theme_button_text(self) -> str:
+        return f"Тема: {theme.theme_label(theme.current_theme_id())}"
+
+    def _update_theme_controls(self):
+        if hasattr(self, "theme_toggle_var"):
+            self.theme_toggle_var.set(self._theme_button_text())
+        if hasattr(self, "s_theme"):
+            label = theme.theme_label(theme.current_theme_id())
+            if self.s_theme.get() != label:
+                self.s_theme.set(label)
+
+    def _apply_theme(self, theme_id, persist=False):
+        applied = theme.apply(self, theme_id)
+        self._update_theme_controls()
+        if persist:
+            self.settings.set("theme", applied)
+        return applied
+
+    def on_toggle_light_dark(self):
+        current = theme.current_theme_id()
+        target = "dark" if current == "light" else "light"
+        self._apply_theme(target, persist=True)
+
+    def _on_theme_selected(self, _event=None):
+        selected = theme.theme_id_for_label(self.s_theme.get())
+        if selected and selected != theme.current_theme_id():
+            self._apply_theme(selected, persist=False)
 
     def _build_tabs(self):
         self.notebook = ttk.Notebook(self)
@@ -215,55 +273,70 @@ class FunPayBotApp(tk.Tk):
             pass
 
     # ---------- Плавное изменение размера вкладки «Настройки» ----------
-    def _cancel_settings_resize(self):
+    def _restore_settings_view(self):
+        self._settings_resizing = False
+        self._window_resizing = False
+        try:
+            if hasattr(self, "settings_resize_placeholder"):
+                self.settings_resize_placeholder.pack_forget()
+            if hasattr(self, "settings_body") and not self.settings_body.winfo_manager():
+                self.settings_body.pack(fill=tk.BOTH, expand=True)
+        except Exception:  # noqa: BLE001
+            pass
+
+    def _cancel_settings_resize(self, reset_fit=True):
         if getattr(self, "_settings_resize_after", None) is not None:
             try:
                 self.after_cancel(self._settings_resize_after)
             except Exception:  # noqa: BLE001
                 pass
             self._settings_resize_after = None
-        if getattr(self, "_settings_resizing", False):
-            self._settings_resizing = False
-            self._window_resizing = False
-            if hasattr(self, "settings_resize_placeholder"):
-                self.settings_resize_placeholder.pack_forget()
-            if hasattr(self, "settings_body"):
-                self.settings_body.pack(fill=tk.BOTH, expand=True)
-        self._settings_body_fitted = False
+        self._restore_settings_view()
+        if reset_fit:
+            self._settings_body_fitted = False
+            self._settings_last_size = None
+
+    def _ensure_settings_visible(self):
+        if hasattr(self, "settings_body") and self.notebook.select() == str(self.tab_settings):
+            self._cancel_settings_resize(reset_fit=False)
 
     def _on_settings_frame_configure(self, event):
         if event.widget is not self.tab_settings or event.width < 10 or event.height < 10:
             return
         if self.notebook.select() != str(self.tab_settings):
             self._settings_body_fitted = False
+            self._settings_last_size = None
             return
+        size = (event.width, event.height)
         if not self._settings_body_fitted:
             self._settings_body_fitted = True
+            self._settings_last_size = size
+            self._restore_settings_view()
             return
-        if self._settings_resizing:
-            if self._settings_resize_after is not None:
-                try:
-                    self.after_cancel(self._settings_resize_after)
-                except Exception:  # noqa: BLE001
-                    pass
-            self._settings_resize_after = self.after(180, self._finish_settings_resize)
+        if size == self._settings_last_size:
             return
-        self._settings_resizing = True
-        self._window_resizing = True
-        try:
-            self.settings_body.pack_forget()
-            self.settings_resize_placeholder.pack(expand=True)
-        except Exception:  # noqa: BLE001
-            pass
+        self._settings_last_size = size
+        if not self._settings_resizing:
+            self._settings_resizing = True
+            self._window_resizing = True
+            try:
+                self.settings_body.pack_forget()
+                self.settings_resize_placeholder.pack(expand=True)
+            except Exception:  # noqa: BLE001
+                pass
+        if self._settings_resize_after is not None:
+            try:
+                self.after_cancel(self._settings_resize_after)
+            except Exception:  # noqa: BLE001
+                pass
         self._settings_resize_after = self.after(180, self._finish_settings_resize)
 
     def _finish_settings_resize(self):
         self._settings_resize_after = None
-        self._settings_resizing = False
-        self._window_resizing = False
+        self._restore_settings_view()
         try:
-            self.settings_resize_placeholder.pack_forget()
-            self.settings_body.pack(fill=tk.BOTH, expand=True)
+            self._settings_last_size = (self.tab_settings.winfo_width(),
+                                        self.tab_settings.winfo_height())
         except Exception:  # noqa: BLE001
             pass
 
@@ -1204,6 +1277,8 @@ class FunPayBotApp(tk.Tk):
         self.stats_var = tk.StringVar(value="Статистика загружается...")
         ttk.Label(top, textvariable=self.stats_var).pack(side=tk.LEFT)
         ttk.Button(top, text="Обновить", command=self._refresh_orders).pack(side=tk.RIGHT)
+        ttk.Button(top, text="Вывод средств", command=self.on_withdraw_funds,
+                   style="Accent.TButton").pack(side=tk.RIGHT, padx=(0, 8))
 
         columns = ("order_id", "kind", "created", "buyer", "lot_key",
                    "account_login", "price", "status")
@@ -1221,6 +1296,218 @@ class FunPayBotApp(tk.Tk):
         scroll = ttk.Scrollbar(self.orders_tree, orient="vertical", command=self.orders_tree.yview)
         self.orders_tree.configure(yscrollcommand=scroll.set)
         scroll.pack(side=tk.RIGHT, fill=tk.Y)
+
+    def on_withdraw_funds(self):
+        token = self.s_golden.get().strip() or str(self.settings.get("golden_key") or "").strip()
+        if not token:
+            messagebox.showwarning("Вывод средств", "Вставьте и сохраните золотой ключ FunPay.")
+            return
+        while True:
+            try:
+                self._withdraw_results.get_nowait()
+            except queue.Empty:
+                break
+        win = tk.Toplevel(self)
+        win.title("Вывод средств FunPay")
+        win.configure(bg=theme.BG)
+        win.transient(self)
+        win.resizable(False, False)
+        win.geometry("580x430")
+        win.bind("<Escape>", lambda _event: win.destroy())
+        body = ttk.Frame(win, padding=14)
+        body.pack(fill=tk.BOTH, expand=True)
+        ttk.Label(body, text="Вывод средств FunPay", foreground=theme.ACCENT,
+                  font=(theme.FONT, 12, "bold")).pack(anchor="w", pady=(0, 6))
+        balance_var = tk.StringVar(value="Баланс: загрузка...")
+        account_var = tk.StringVar(value=self._funpay_account_label())
+        ttk.Label(body, textvariable=balance_var, wraplength=520,
+                  justify=tk.LEFT).pack(anchor="w", pady=(0, 4))
+        ttk.Label(body, textvariable=account_var, foreground=theme.MUTED).pack(
+            anchor="w", pady=(0, 8))
+        form = ttk.Frame(body)
+        form.pack(fill=tk.X, pady=4)
+        form.columnconfigure(1, weight=1)
+        ttk.Label(form, text="Валюта:").grid(row=0, column=0, sticky="w", pady=4)
+        currency_var = tk.StringVar(value=withdrawal_mod.CURRENCY_LABELS["RUB"])
+        cmb_currency = ttk.Combobox(
+            form, textvariable=currency_var, state="readonly", width=26,
+            values=list(withdrawal_mod.CURRENCY_LABELS.values()))
+        cmb_currency.grid(row=0, column=1, sticky="w", padx=6, pady=4)
+        ttk.Label(form, text="Кошелёк:").grid(row=1, column=0, sticky="w", pady=4)
+        wallet_var = tk.StringVar(value=withdrawal_mod.WALLET_LABELS["QIWI"])
+        cmb_wallet = ttk.Combobox(
+            form, textvariable=wallet_var, state="readonly", width=36,
+            values=list(withdrawal_mod.WALLET_LABELS.values()))
+        cmb_wallet.grid(row=1, column=1, sticky="w", padx=6, pady=4)
+        ttk.Label(form, text="Сумма:").grid(row=2, column=0, sticky="w", pady=4)
+        amount_var = tk.StringVar()
+        ent_amount = ttk.Entry(form, textvariable=amount_var, width=20)
+        ent_amount.grid(row=2, column=1, sticky="w", padx=6, pady=4)
+        ttk.Label(form, text="Адрес кошелька:").grid(row=3, column=0, sticky="w", pady=4)
+        address_var = tk.StringVar()
+        ent_address = ttk.Entry(form, textvariable=address_var, width=52)
+        ent_address.grid(row=3, column=0, columnspan=2, sticky="we", pady=4)
+        ttk.Label(
+            body,
+            text="Вывод выполняется через FunPay. Проверьте валюту, кошелёк и адрес: "
+                 "отменить операцию после подтверждения нельзя.",
+            foreground=theme.MUTED, wraplength=520, justify=tk.LEFT,
+        ).pack(anchor="w", pady=(8, 8))
+        btn_row = ttk.Frame(body)
+        btn_row.pack(fill=tk.X, pady=(8, 0))
+        balance_btn = ttk.Button(btn_row, text="Обновить баланс")
+        withdraw_btn = ttk.Button(btn_row, text="Вывести", style="Accent.TButton")
+        close_btn = ttk.Button(btn_row, text="Закрыть", command=win.destroy)
+        balance_btn.pack(side=tk.LEFT)
+        withdraw_btn.pack(side=tk.LEFT, padx=8)
+        close_btn.pack(side=tk.RIGHT)
+        state = {"available": {}, "closed": False}
+
+        def set_busy(busy, text="Вывести"):
+            btn_state = tk.DISABLED if busy else tk.NORMAL
+            balance_btn.configure(state=btn_state)
+            withdraw_btn.configure(state=btn_state, text=text if busy else "Вывести")
+
+        def refresh_balance():
+            if state["closed"] or not win.winfo_exists():
+                return
+            balance_var.set("Баланс: загрузка...")
+            set_busy(True)
+
+            def worker():
+                try:
+                    from FunPayAPI import Account
+                    account_obj = Account(token).get()
+                    name = (getattr(account_obj, "username", "")
+                            or getattr(account_obj, "nickname", "") or "")
+                    balance = account_obj.get_balance()
+                    text = withdrawal_mod.format_balance(balance)
+                    available = {
+                        code: withdrawal_mod.available_for(balance, code)
+                        for code in withdrawal_mod.CURRENCY_LABELS
+                    }
+                    self._withdraw_results.put(
+                        ("balance", "ok", (text, available, name), ""))
+                except Exception as exc:  # noqa: BLE001
+                    self._withdraw_results.put(
+                        ("balance", "err", None, str(exc)))
+
+            threading.Thread(target=worker, name="WithdrawBalance", daemon=True).start()
+
+        def do_withdraw():
+            currency_code = withdrawal_mod.label_to_code(
+                withdrawal_mod.CURRENCY_LABELS, currency_var.get(), "RUB")
+            wallet_code = withdrawal_mod.label_to_code(
+                withdrawal_mod.WALLET_LABELS, wallet_var.get())
+            try:
+                amount = withdrawal_mod.parse_amount(amount_var.get())
+                address = withdrawal_mod.validate_address(address_var.get())
+            except ValueError as exc:
+                messagebox.showwarning("Вывод средств", str(exc), parent=win)
+                return
+            if not wallet_code:
+                messagebox.showwarning("Вывод средств", "Выберите кошелёк.", parent=win)
+                return
+            available = state["available"].get(currency_code)
+            if available is not None and amount > float(available) + 1e-9:
+                messagebox.showwarning(
+                    "Вывод средств",
+                    f"Сумма больше доступного к выводу: {available:.2f} {currency_code}.",
+                    parent=win)
+                return
+            wallet_label = wallet_var.get()
+            masked = withdrawal_mod.mask_address(address)
+            if not messagebox.askyesno(
+                "Подтверждение вывода",
+                f"Вывести {amount:.2f} {currency_code}?\n"
+                f"Кошелёк: {wallet_label}\nАдрес: {masked}\n\n"
+                "Отменить операцию после подтверждения нельзя.",
+                parent=win,
+            ):
+                return
+            self.log.info(
+                f"Запрос вывода средств: {amount:.2f} {currency_code}, "
+                f"кошелёк {wallet_label}, адрес {masked}")
+            set_busy(True, "Вывод...")
+
+            def worker():
+                try:
+                    from FunPayAPI import Account
+                    from FunPayAPI.common import enums
+                    account_obj = Account(token).get()
+                    currency = getattr(enums.Currency, currency_code)
+                    wallet = getattr(enums.Wallet, wallet_code)
+                    result = account_obj.withdraw(currency, wallet, amount, address)
+                    self._withdraw_results.put(("withdraw", "ok", result, currency_code))
+                except Exception as exc:  # noqa: BLE001
+                    self._withdraw_results.put(
+                        ("withdraw", "err", None, str(exc)))
+
+            threading.Thread(target=worker, name="WithdrawFunds", daemon=True).start()
+
+        def poll_results():
+            if state["closed"]:
+                return
+            try:
+                if not win.winfo_exists():
+                    state["closed"] = True
+                    return
+            except Exception:  # noqa: BLE001
+                state["closed"] = True
+                return
+            while True:
+                try:
+                    action, status, payload, message = self._withdraw_results.get_nowait()
+                except queue.Empty:
+                    break
+                if action == "balance":
+                    if status == "ok":
+                        text, available, name = payload
+                        balance_var.set(f"Баланс: {text}")
+                        state["available"] = available
+                        if name:
+                            self._set_funpay_account(name)
+                            account_var.set(self._funpay_account_label())
+                    else:
+                        balance_var.set(f"Баланс: не удалось получить — {message}")
+                    set_busy(False)
+                elif action == "withdraw":
+                    set_busy(False)
+                    if status == "ok":
+                        amount_text = ""
+                        try:
+                            amount_text = f"{float(payload):.2f}"
+                        except (TypeError, ValueError):
+                            amount_text = str(payload)
+                        currency_text = message or ""
+                        self.log.info(
+                            f"Вывод средств выполнен: {amount_text} {currency_text}".strip())
+                        messagebox.showinfo(
+                            "Вывод средств",
+                            f"Средства выведены: {amount_text} {currency_text}".strip(),
+                            parent=win)
+                        amount_var.set("")
+                        refresh_balance()
+                    else:
+                        self.log.error(f"Ошибка вывода средств: {message}")
+                        messagebox.showerror(
+                            "Вывод средств",
+                            f"Не удалось вывести средства:\n{message}",
+                            parent=win)
+            try:
+                if win.winfo_exists():
+                    win.after(200, poll_results)
+            except Exception:  # noqa: BLE001
+                pass
+
+        balance_btn.configure(command=refresh_balance)
+        withdraw_btn.configure(command=do_withdraw)
+        win.protocol("WM_DELETE_WINDOW", lambda: (state.__setitem__("closed", True),
+                                                 win.destroy()))
+        win.grab_set()
+        ent_amount.focus_set()
+        win.after(50, refresh_balance)
+        win.after(200, poll_results)
 
     def _refresh_orders(self):
         rows = []
@@ -1255,6 +1542,8 @@ class FunPayBotApp(tk.Tk):
     # ---------- Вкладка «Настройки» ----------
     def _build_settings_tab(self):
         self.s_golden = tk.StringVar()
+        self.funpay_account_var = tk.StringVar(value=self._funpay_account_label())
+        self.s_theme = tk.StringVar(value=theme.theme_label(theme.current_theme_id()))
         self.s_poll = tk.StringVar()
         self.s_interval = tk.StringVar()
         self.s_jitter = tk.StringVar()
@@ -1305,6 +1594,7 @@ class FunPayBotApp(tk.Tk):
         self.settings_resize_placeholder = ttk.Label(
             self.tab_settings, text="Изменение размера…", foreground=theme.MUTED)
         self._settings_body_fitted = False
+        self._settings_last_size = None
         self._settings_resize_after = None
         self._settings_resizing = False
         self.tab_settings.bind("<Configure>", self._on_settings_frame_configure, add="+")
@@ -1335,6 +1625,8 @@ class FunPayBotApp(tk.Tk):
 
         add_entry(tab_main, 0, "Золотой ключ FunPay (хранится локально, шифруется):",
                   self.s_golden, show="*", width=60)
+        ttk.Label(tab_main, textvariable=self.funpay_account_var,
+                  foreground=theme.MUTED).grid(row=0, column=2, sticky="w", padx=(8, 0))
         add_entry(tab_main, 1, "Задержка опроса, секунд (1–120):", self.s_poll)
         add_entry(tab_main, 2, "Интервал автоподнятия лотов, минут:", self.s_interval)
         add_entry(tab_main, 3, "Разброс интервала поднятия, секунд (±):", self.s_jitter)
@@ -1345,8 +1637,15 @@ class FunPayBotApp(tk.Tk):
         ttk.Checkbutton(tab_main, text="Скрывать лот при нуле остатка и возвращать после пополнения",
                         variable=self.s_auto_toggle).grid(row=6, column=0, columnspan=2, sticky="w", pady=4)
         add_entry(tab_main, 7, "Порог предупреждения об остатке (0 = выключить):", self.s_low_stock)
+        theme_frame = ttk.Frame(tab_main)
+        theme_frame.grid(row=8, column=0, columnspan=3, sticky="w", pady=(10, 2))
+        ttk.Label(theme_frame, text="Тема оформления:").pack(side=tk.LEFT)
+        self.cmb_theme = ttk.Combobox(theme_frame, textvariable=self.s_theme, state="readonly",
+                                      width=26, values=theme.theme_names())
+        self.cmb_theme.pack(side=tk.LEFT, padx=8)
+        self.cmb_theme.bind("<<ComboboxSelected>>", self._on_theme_selected)
         check_frame = ttk.Frame(tab_main)
-        check_frame.grid(row=8, column=0, columnspan=2, sticky="w", pady=(10, 2))
+        check_frame.grid(row=9, column=0, columnspan=2, sticky="w", pady=(10, 2))
         ttk.Button(check_frame, text="Проверить подключение",
                    command=self.on_test_connection,
                    style="Accent.TButton").pack(side=tk.LEFT)
@@ -1354,7 +1653,7 @@ class FunPayBotApp(tk.Tk):
         ttk.Label(tab_main,
                   text="Пароли, Steam Guard секреты и золотой ключ шифруются Windows DPAPI "
                        "и не покидают этот компьютер.",
-                  foreground=theme.MUTED).grid(row=9, column=0, columnspan=2, sticky="w", pady=4)
+                  foreground=theme.MUTED).grid(row=10, column=0, columnspan=3, sticky="w", pady=4)
 
         # --- Выдача и склад ---
         ttk.Label(
@@ -1673,6 +1972,7 @@ class FunPayBotApp(tk.Tk):
     def _load_settings_to_form(self):
         s = self.settings
         self.s_golden.set(s.get("golden_key") or "")
+        self.s_theme.set(theme.theme_label(theme.normalize_theme_id(s.get("theme"))))
         self.s_poll.set(str(s.get("poll_delay")))
         self.s_interval.set(str(s.get("raise_interval_minutes")))
         self.s_jitter.set(str(s.get("raise_jitter_seconds")))
@@ -1959,8 +2259,13 @@ class FunPayBotApp(tk.Tk):
                 autostart_value = current_autostart
                 self.log.warn(f"Автозапуск не изменён: {error}")
 
+        golden_key = self.s_golden.get().strip()
+        key_changed = golden_key != (self.settings.get("golden_key") or "")
+        selected_theme = (theme.theme_id_for_label(self.s_theme.get())
+                          or theme.current_theme_id())
         self.settings.update({
-            "golden_key": self.s_golden.get().strip(),
+            "golden_key": golden_key,
+            "theme": selected_theme,
             "poll_delay": poll,
             "raise_interval_minutes": interval,
             "raise_jitter_seconds": jitter,
@@ -2018,11 +2323,17 @@ class FunPayBotApp(tk.Tk):
             "autostart": autostart_value,
         })
         self._refresh_bonus_lot_choices()
+        if key_changed:
+            self.settings.set("funpay_account", "")
+            self._refresh_funpay_account_label()
+        self._apply_theme(selected_theme, persist=False)
         self.log.info("Настройки сохранены")
         message = "Настройки сохранены."
         if autostart_error:
             message += f"\nАвтозапуск не изменён: {autostart_error}"
+        self._ensure_settings_visible()
         messagebox.showinfo("Настройки", message)
+        self._ensure_settings_visible()
 
     def on_test_connection(self):
         token = self.s_golden.get().strip()
@@ -2036,7 +2347,7 @@ class FunPayBotApp(tk.Tk):
                 from FunPayAPI import Account
                 account = Account(token).get()
                 name = getattr(account, "username", "") or getattr(account, "nickname", "") or ""
-                self._test_results.put(("ok", f"Подключение успешно. Аккаунт: {name or 'неизвестно'}"))
+                self._test_results.put(("ok", f"Подключение успешно. Аккаунт: {name or 'неизвестно'}", name))
             except Exception as exc:  # noqa: BLE001
                 self._test_results.put(("err", f"Не удалось подключиться: {exc}"))
 
@@ -2230,14 +2541,6 @@ class FunPayBotApp(tk.Tk):
         scroll.pack(side=tk.RIGHT, fill=tk.Y)
         ttk.Button(self.tab_log, text="Очистить окно журнала", command=self._clear_log_window).pack(anchor="w", pady=4)
         self._log_line_count = 0
-        try:
-            if os.path.isfile(LOG_PATH):
-                with open(LOG_PATH, "r", encoding="utf-8", errors="replace") as f:
-                    tail = f.readlines()[-500:]
-                self._log_line_count = len(tail)
-                self._append_log_lines([line.rstrip("\n") for line in tail])
-        except Exception:  # noqa: BLE001
-            pass
 
     def _append_log_lines(self, lines):
         if not lines:
@@ -2274,10 +2577,14 @@ class FunPayBotApp(tk.Tk):
                     pass
             while True:
                 try:
-                    status, message = self._test_results.get_nowait()
+                    result = self._test_results.get_nowait()
                 except queue.Empty:
                     break
+                status, message = result[0], result[1]
+                account_name = result[2] if len(result) > 2 else ""
                 if status == "ok":
+                    if account_name:
+                        self._set_funpay_account(account_name)
                     self.log.info(message)
                     messagebox.showinfo("Проверка подключения", message)
                 else:
@@ -2300,6 +2607,7 @@ class FunPayBotApp(tk.Tk):
                 except queue.Empty:
                     break
                 self._handle_update_result(kind, payload, message)
+            self._refresh_funpay_account_label()
             running = self.engine.running
             self.status_var.set("Движок работает" if running else "Движок остановлен")
             self.btn_start.configure(state=tk.DISABLED if running else tk.NORMAL)

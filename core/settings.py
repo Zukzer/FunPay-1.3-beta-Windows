@@ -13,6 +13,8 @@ SENSITIVE_KEYS = ("golden_key", "telegram_token", "lolka_webhook_url")
 
 DEFAULT_SETTINGS = {
     "golden_key": "",              # золотой ключ FunPay (хранится только локально)
+    "funpay_account": "",          # имя аккаунта, к которому привязан бот (не секрет)
+    "theme": "light",              # тема оформления: light / dark / кастомные
     "poll_delay": 4,               # задержка опроса, секунд
     "raise_interval_minutes": 60,  # интервал автоподнятия лотов, минут
     "raise_jitter_seconds": 120,   # случайный разброс интервала поднятия, секунд

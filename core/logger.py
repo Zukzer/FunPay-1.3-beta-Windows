@@ -8,6 +8,20 @@ import threading
 MAX_LOG_BYTES = 2 * 1024 * 1024
 
 
+def archive_previous_log(log_path: str) -> str:
+    """Сохраняет прошлый app.log как app.log.prev и освобождает путь для новой сессии."""
+    try:
+        if os.path.isfile(log_path):
+            previous = log_path + ".prev"
+            if os.path.exists(previous):
+                os.remove(previous)
+            os.replace(log_path, previous)
+            return previous
+    except OSError:
+        pass
+    return ""
+
+
 class EventLog:
     """Потокобезопасный журнал с очередью сообщений для GUI."""
 

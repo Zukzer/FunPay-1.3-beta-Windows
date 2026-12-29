@@ -5,7 +5,7 @@ import os
 import zipfile
 
 BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-VERSION_SLUG = "1.4-beta"
+VERSION_SLUG = "1.4.1-beta"
 RELEASE_DIR = os.path.join(BASE_DIR, "release")
 WIN_ZIP_NAME = f"FunPay-{VERSION_SLUG}-win64.zip"
 SOURCE_ZIP_NAME = f"FunPay-{VERSION_SLUG}-source.zip"

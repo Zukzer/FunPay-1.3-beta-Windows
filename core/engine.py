@@ -351,6 +351,17 @@ class FunPayEngine:
         except TypeError:
             return runner.listen(requests_delay=delay)
 
+    def _remember_account_name(self, username) -> None:
+        """Сохраняет имя привязанного аккаунта FunPay для отображения в окне."""
+        name = str(username or "").strip()
+        if not name:
+            return
+        try:
+            if self.settings.get("funpay_account") != name:
+                self.settings.set("funpay_account", name)
+        except Exception:  # noqa: BLE001
+            pass
+
     # ---------- Основной цикл ----------
     def _run(self):
         token = (self.settings.get("golden_key") or "").strip()
@@ -359,6 +370,7 @@ class FunPayEngine:
                 acc, runner = self._create_runner(token)
                 self._acc = acc
                 username = _get(acc, "username", "nickname", default="")
+                self._remember_account_name(username)
                 self.log.info(f"Подключение к FunPay выполнено (аккаунт: {username or 'неизвестно'})")
             except Exception as exc:  # noqa: BLE001
                 self.log.error(f"Не удалось подключиться к FunPay (проверьте интернет и золотой ключ): {exc}")
@@ -425,6 +437,7 @@ class FunPayEngine:
                     self._acc = acc
                     failures = 0
                     username = _get(acc, "username", "nickname", default="")
+                    self._remember_account_name(username)
                     self.log.info(f"Переподключение к FunPay выполнено (аккаунт: {username or 'неизвестно'})")
                     reconnected = True
                     break
