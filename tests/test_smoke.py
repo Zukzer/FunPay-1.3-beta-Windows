@@ -20,7 +20,7 @@ class SmokeTests(unittest.TestCase):
         self.assertTrue(hasattr(settings, "Settings"))
         self.assertTrue(hasattr(storage, "AccountStorage"))
         self.assertTrue(hasattr(secrets, "protect"))
-        self.assertEqual(version.APP_VERSION, "1.3 beta")
+        self.assertEqual(version.APP_VERSION, "1.4 beta")
         self.assertEqual(os.path.abspath(app.BASE_DIR), os.path.abspath(BASE))
 
     def test_gui_constructs_and_closes(self):
@@ -55,7 +55,7 @@ class SmokeTests(unittest.TestCase):
 
             window = app.FunPayBotApp()
             window.update()
-            self.assertIn("1.3 beta", window.title())
+            self.assertIn("1.4 beta", window.title())
             tabs = [window.notebook.tab(t, "text") for t in window.notebook.tabs()]
             self.assertEqual(tabs, ["Аккаунты", "Аренды", "Заказы и статистика",
                                     "Настройки", "Журнал"])

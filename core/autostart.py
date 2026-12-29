@@ -55,6 +55,27 @@ def set_autostart(enabled: bool, app_path: str) -> tuple[bool, str]:
         return False, str(exc)
 
 
+def bring_existing_window_to_front(title: str) -> bool:
+    """Пытается развернуть уже открытое окно приложения (Windows)."""
+    if sys.platform != "win32" or not title:
+        return False
+    try:
+        import ctypes
+        user32 = ctypes.windll.user32
+        user32.FindWindowW.argtypes = [ctypes.c_wchar_p, ctypes.c_wchar_p]
+        user32.FindWindowW.restype = ctypes.c_void_p
+        user32.ShowWindow.argtypes = [ctypes.c_void_p, ctypes.c_int]
+        user32.SetForegroundWindow.argtypes = [ctypes.c_void_p]
+        hwnd = user32.FindWindowW(None, title)
+        if not hwnd:
+            return False
+        user32.ShowWindow(hwnd, 9)   # SW_RESTORE
+        user32.SetForegroundWindow(hwnd)
+        return True
+    except Exception:  # noqa: BLE001
+        return False
+
+
 def acquire_single_instance(name: str = MUTEX_NAME) -> bool:
     """Не даёт запустить второй экземпляр на Windows. Возвращает True, если можно работать."""
     global _single_mutex

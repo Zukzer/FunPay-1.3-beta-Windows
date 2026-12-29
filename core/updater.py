@@ -232,7 +232,8 @@ def sha256_file(path: str) -> str:
 
 
 def _download_file(url: str, destination: str, opener=None,
-                   timeout: float = 60.0, max_bytes: int = MAX_UPDATE_BYTES) -> int:
+                   timeout: float = 60.0, max_bytes: int = MAX_UPDATE_BYTES,
+                   progress=None, expected_size: int = 0) -> int:
     parsed = urllib.parse.urlparse(str(url or ""))
     if parsed.scheme.lower() != "https" or not parsed.netloc:
         raise UpdateError("Ссылка на архив обновления должна быть HTTPS.")
@@ -249,7 +250,17 @@ def _download_file(url: str, destination: str, opener=None,
                 if total > max_bytes:
                     raise UpdateError("Архив обновления слишком большой.")
                 f.write(chunk)
+                if progress is not None:
+                    try:
+                        progress(total, expected_size)
+                    except Exception:  # noqa: BLE001
+                        pass
         os.replace(temp_path, destination)
+        if progress is not None:
+            try:
+                progress(total, expected_size or total)
+            except Exception:  # noqa: BLE001
+                pass
         return total
     except Exception:
         try:
@@ -277,7 +288,7 @@ def _cleanup_update_dir(updates_dir: str) -> None:
 
 
 def prepare_update(info: UpdateInfo, updates_dir: str, opener=None,
-                   timeout: float = 60.0) -> str:
+                   timeout: float = 60.0, progress=None) -> str:
     """Скачивает архив обновления, проверяет SHA-256 и возвращает путь к новому exe."""
     if not info or not info.asset_url:
         raise UpdateError("В релизе нет ссылки на архив обновления.")
@@ -304,7 +315,8 @@ def prepare_update(info: UpdateInfo, updates_dir: str, opener=None,
     if not expected:
         raise UpdateError("В релизе нет SHA-256 для архива обновления. Установка отменена.")
 
-    _download_file(info.asset_url, zip_path, opener=opener, timeout=timeout)
+    _download_file(info.asset_url, zip_path, opener=opener, timeout=timeout,
+                   progress=progress, expected_size=info.asset_size)
     actual = sha256_file(zip_path)
     if actual.lower() != expected.lower():
         try:
@@ -430,8 +442,35 @@ def launch_update_helper(staged_exe: str, target_exe: str, old_pid: int) -> None
         raise UpdateError(f"Не удалось запустить установщик обновления: {exc}") from exc
 
 
+def write_health_marker(app_dir: str, version: str) -> None:
+    """Отмечает успешный запуск приложения для отката обновления."""
+    try:
+        data_dir = os.path.join(app_dir, "data")
+        os.makedirs(data_dir, exist_ok=True)
+        with open(os.path.join(data_dir, "update_ok.json"), "w", encoding="utf-8") as f:
+            json.dump({"version": version, "time": time.time()}, f, ensure_ascii=False)
+    except OSError:
+        pass
+
+
+def _wait_for_update_health(marker_path: str, process=None, timeout: float = 60.0) -> bool:
+    deadline = time.time() + max(0.0, timeout)
+    while time.time() < deadline:
+        if os.path.isfile(marker_path):
+            return True
+        if process is not None:
+            try:
+                if process.poll() is not None:
+                    return False
+            except Exception:  # noqa: BLE001
+                pass
+        time.sleep(0.5)
+    return os.path.isfile(marker_path)
+
+
 def apply_update(staged_exe: str, target_exe: str, old_pid=None,
-                 wait_timeout: float = 60.0, launch: bool = True) -> bool:
+                 wait_timeout: float = 60.0, launch: bool = True,
+                 health_timeout: float = 60.0) -> bool:
     """Заменяет старый exe новым после выхода старого процесса и запускает его."""
     staged_exe = os.path.abspath(staged_exe)
     target_exe = os.path.abspath(target_exe)
@@ -481,12 +520,19 @@ def apply_update(staged_exe: str, target_exe: str, old_pid=None,
         raise UpdateError(f"Не удалось заменить FunPay.exe: {exc}") from exc
 
     if launch:
+        marker_path = os.path.join(target_dir, "data", "update_ok.json")
+        try:
+            if os.path.exists(marker_path):
+                os.remove(marker_path)
+        except OSError:
+            pass
+        proc = None
         try:
             flags = 0
             if sys.platform == "win32":
                 flags = (getattr(subprocess, "DETACHED_PROCESS", 0)
                          | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0))
-            subprocess.Popen([target_exe], cwd=target_dir, close_fds=True, creationflags=flags)
+            proc = subprocess.Popen([target_exe], cwd=target_dir, close_fds=True, creationflags=flags)
         except Exception as exc:  # noqa: BLE001
             if backup_path and os.path.isfile(backup_path):
                 try:
@@ -494,6 +540,33 @@ def apply_update(staged_exe: str, target_exe: str, old_pid=None,
                 except OSError:
                     pass
             raise UpdateError(f"Не удалось запустить новую версию: {exc}") from exc
+        if health_timeout and not _wait_for_update_health(marker_path, proc, health_timeout):
+            try:
+                if proc is not None and proc.poll() is None:
+                    proc.terminate()
+                    try:
+                        proc.wait(timeout=5)
+                    except Exception:  # noqa: BLE001
+                        proc.kill()
+            except Exception:  # noqa: BLE001
+                pass
+            if backup_path and os.path.isfile(backup_path):
+                try:
+                    shutil.copy2(backup_path, target_exe)
+                    if sys.platform == "win32":
+                        flags = (getattr(subprocess, "DETACHED_PROCESS", 0)
+                                 | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0))
+                    else:
+                        flags = 0
+                    subprocess.Popen([target_exe], cwd=target_dir, close_fds=True,
+                                     creationflags=flags)
+                    raise UpdateError(
+                        "Новая версия не запустилась — восстановлена предыдущая версия.")
+                except UpdateError:
+                    raise
+                except Exception:  # noqa: BLE001
+                    pass
+            raise UpdateError("Новая версия не запустилась, резервная копия не найдена.")
     return True
 
 

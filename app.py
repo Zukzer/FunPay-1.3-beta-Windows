@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""FunPay 1.3 beta — приложение для автоматизации продаж на FunPay.
+"""FunPay 1.4 beta — приложение для автоматизации продаж на FunPay.
 
 Запуск: FunPay.exe (собранная версия), python app.py или start.bat. Интерфейс на
 русском, данные хранятся локально в папке data рядом с приложением. Золотой
@@ -12,6 +12,7 @@ import sys
 import threading
 import time
 import tkinter as tk
+import traceback
 import webbrowser
 from datetime import datetime
 from tkinter import ttk, messagebox, filedialog, simpledialog
@@ -32,7 +33,7 @@ from core.storage import (
 from core.logger import EventLog
 from core.importer import (
     parse_text_records, parse_csv_records_with_lot, read_text_file, export_csv,
-    parse_mafile,
+    export_csv_safe, parse_mafile,
 )
 from core.engine import (
     FunPayEngine, parse_time_hhmm, parse_rental_plans, parse_duration_minutes,
@@ -41,11 +42,42 @@ from core.engine import (
 from core.notifications import validate_lolka_webhook_url, send_lolka_webhook
 from core import autostart as autostart_mod
 from core import updater as updater_mod
+from core import theme
 
 DATA_DIR = os.path.join(BASE_DIR, "data")
 CONFIG_PATH = os.path.join(DATA_DIR, "config.json")
 DB_PATH = os.path.join(DATA_DIR, "accounts.db")
 LOG_PATH = os.path.join(DATA_DIR, "app.log")
+ERROR_LOG_PATH = os.path.join(DATA_DIR, "error.log")
+
+
+def append_error_log(message: str) -> None:
+    """Дописывает аварийную ошибку в data/error.log (не роняет приложение)."""
+    try:
+        os.makedirs(DATA_DIR, exist_ok=True)
+        with open(ERROR_LOG_PATH, "a", encoding="utf-8") as f:
+            f.write(f"{time.strftime('%Y-%m-%d %H:%M:%S')} {str(message).rstrip()}\n")
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def install_error_handlers() -> None:
+    def handle(exc_type, exc_value, tb):
+        try:
+            append_error_log("".join(traceback.format_exception(exc_type, exc_value, tb)))
+        except Exception:  # noqa: BLE001
+            pass
+
+    sys.excepthook = handle
+
+    def thread_handle(args):
+        try:
+            append_error_log("".join(traceback.format_exception(
+                args.exc_type, args.exc_value, args.exc_traceback)))
+        except Exception:  # noqa: BLE001
+            pass
+
+    threading.excepthook = thread_handle
 
 
 class FunPayBotApp(tk.Tk):
@@ -53,9 +85,10 @@ class FunPayBotApp(tk.Tk):
 
     def __init__(self):
         super().__init__()
+        theme.apply(self)
         self.title(f"{APP_TITLE} — автоматизация продаж")
-        self.geometry("1060x840")
-        self.minsize(920, 680)
+        self.geometry("1120x860")
+        self.minsize(960, 700)
         os.makedirs(DATA_DIR, exist_ok=True)
         self.settings = Settings(CONFIG_PATH)
         self.storage = AccountStorage(DB_PATH)
@@ -66,6 +99,8 @@ class FunPayBotApp(tk.Tk):
         self._lolka_results = queue.Queue()
         self._update_results = queue.Queue()
         self._update_busy = False
+        self._check_progress_total = 0
+        self._check_progress_done = 0
         self._tray_icon = None
         self._force_exit = False
         self._handling_unmap = False
@@ -75,20 +110,28 @@ class FunPayBotApp(tk.Tk):
 
         self._build_top()
         self._build_tabs()
+        theme.style_text_widgets(self)
         self._refresh_accounts()
         self._load_settings_to_form()
         self._refresh_orders()
         self._refresh_rentals()
         self.log.info(f"{APP_TITLE}: приложение запущено")
+        updater_mod.write_health_marker(BASE_DIR, APP_VERSION)
         self.protocol("WM_DELETE_WINDOW", self._on_window_close)
         self.bind("<Unmap>", self._on_window_unmap, add="+")
         self._poll_after = self.after(300, self._poll_log)
+        if getattr(sys, "frozen", False) and bool(self.settings.get("check_updates_on_startup")):
+            self.after(2000, lambda: self.on_check_updates(silent=True))
 
     # ---------- Резервные копии ----------
     def _make_backups(self):
         try:
             backup_dir = os.path.join(DATA_DIR, "backups")
             os.makedirs(backup_dir, exist_ok=True)
+            try:
+                self.storage.checkpoint()
+            except Exception:  # noqa: BLE001
+                pass
             stamp = time.strftime("%Y%m%d-%H%M%S")
             for src, prefix, ext in ((CONFIG_PATH, "config", ".json"),
                                      (DB_PATH, "accounts", ".db")):
@@ -106,16 +149,32 @@ class FunPayBotApp(tk.Tk):
 
     # ---------- Верхняя панель ----------
     def _build_top(self):
-        bar = ttk.Frame(self, padding=8)
+        bar = ttk.Frame(self, style="Header.TFrame", padding=(16, 10))
         bar.pack(fill=tk.X)
-        self.btn_start = ttk.Button(bar, text="▶ Старт", command=self.on_start)
-        self.btn_start.pack(side=tk.LEFT, padx=4)
-        self.btn_stop = ttk.Button(bar, text="■ Стоп", command=self.on_stop, state=tk.DISABLED)
+        brand = ttk.Frame(bar, style="Header.TFrame")
+        brand.pack(side=tk.LEFT)
+        badge = tk.Canvas(brand, width=34, height=34, bg=theme.HEADER_BG,
+                          highlightthickness=0)
+        badge.create_rectangle(2, 2, 32, 32, fill=theme.ACCENT, outline="")
+        badge.create_text(17, 17, text="Z", fill="#04121d",
+                          font=(theme.FONT, 16, "bold"))
+        badge.pack(side=tk.LEFT, padx=(0, 8))
+        ttk.Label(brand, text="FunPay", style="Brand.TLabel").pack(side=tk.LEFT)
+        ttk.Label(brand, text=APP_VERSION, style="BrandAccent.TLabel").pack(
+            side=tk.LEFT, padx=(6, 0))
+        self.btn_start = ttk.Button(bar, text="▶ Старт", command=self.on_start,
+                                    style="Accent.TButton")
+        self.btn_start.pack(side=tk.LEFT, padx=(16, 4))
+        self.btn_stop = ttk.Button(bar, text="■ Стоп", command=self.on_stop,
+                                   state=tk.DISABLED, style="Danger.TButton")
         self.btn_stop.pack(side=tk.LEFT, padx=4)
         self.status_var = tk.StringVar(value="Движок остановлен")
-        ttk.Label(bar, textvariable=self.status_var).pack(side=tk.LEFT, padx=12)
-        ttk.Label(bar, text=APP_TITLE, foreground="#555").pack(side=tk.RIGHT)
-        self.btn_update = ttk.Button(bar, text="Обновления", command=self.on_check_updates)
+        ttk.Label(bar, textvariable=self.status_var, style="Status.TLabel").pack(
+            side=tk.LEFT, padx=12)
+        ttk.Label(bar, text=f"v{APP_VERSION}", style="MutedHeader.TLabel").pack(
+            side=tk.RIGHT, padx=6)
+        self.btn_update = ttk.Button(bar, text="Обновления", command=self.on_check_updates,
+                                     style="Ghost.TButton")
         self.btn_update.pack(side=tk.RIGHT, padx=6)
 
     def _build_tabs(self):
@@ -143,6 +202,8 @@ class FunPayBotApp(tk.Tk):
             selected = self.notebook.select()
             if selected != str(self.tab_accounts):
                 self._cancel_accounts_resize()
+            if selected != str(self.tab_settings):
+                self._cancel_settings_resize()
             if selected == str(self.tab_orders):
                 self._refresh_orders()
             elif selected == str(self.tab_rentals):
@@ -150,6 +211,59 @@ class FunPayBotApp(tk.Tk):
             elif selected == str(self.tab_accounts):
                 self._fit_accounts_body()
                 self._refresh_accounts()
+        except Exception:  # noqa: BLE001
+            pass
+
+    # ---------- Плавное изменение размера вкладки «Настройки» ----------
+    def _cancel_settings_resize(self):
+        if getattr(self, "_settings_resize_after", None) is not None:
+            try:
+                self.after_cancel(self._settings_resize_after)
+            except Exception:  # noqa: BLE001
+                pass
+            self._settings_resize_after = None
+        if getattr(self, "_settings_resizing", False):
+            self._settings_resizing = False
+            self._window_resizing = False
+            if hasattr(self, "settings_resize_placeholder"):
+                self.settings_resize_placeholder.pack_forget()
+            if hasattr(self, "settings_body"):
+                self.settings_body.pack(fill=tk.BOTH, expand=True)
+        self._settings_body_fitted = False
+
+    def _on_settings_frame_configure(self, event):
+        if event.widget is not self.tab_settings or event.width < 10 or event.height < 10:
+            return
+        if self.notebook.select() != str(self.tab_settings):
+            self._settings_body_fitted = False
+            return
+        if not self._settings_body_fitted:
+            self._settings_body_fitted = True
+            return
+        if self._settings_resizing:
+            if self._settings_resize_after is not None:
+                try:
+                    self.after_cancel(self._settings_resize_after)
+                except Exception:  # noqa: BLE001
+                    pass
+            self._settings_resize_after = self.after(180, self._finish_settings_resize)
+            return
+        self._settings_resizing = True
+        self._window_resizing = True
+        try:
+            self.settings_body.pack_forget()
+            self.settings_resize_placeholder.pack(expand=True)
+        except Exception:  # noqa: BLE001
+            pass
+        self._settings_resize_after = self.after(180, self._finish_settings_resize)
+
+    def _finish_settings_resize(self):
+        self._settings_resize_after = None
+        self._settings_resizing = False
+        self._window_resizing = False
+        try:
+            self.settings_resize_placeholder.pack_forget()
+            self.settings_body.pack(fill=tk.BOTH, expand=True)
         except Exception:  # noqa: BLE001
             pass
 
@@ -226,7 +340,7 @@ class FunPayBotApp(tk.Tk):
         self.accounts_body = ttk.Frame(self.tab_accounts)
         self.accounts_body.place(x=0, y=0, width=1, height=1)
         self.accounts_resize_placeholder = ttk.Label(
-            self.tab_accounts, text="Изменение размера…", foreground="#666")
+            self.tab_accounts, text="Изменение размера…", foreground=theme.MUTED)
         self._accounts_body_fitted = False
         self._accounts_resize_after = None
         self._window_resizing = False
@@ -278,30 +392,58 @@ class FunPayBotApp(tk.Tk):
         search_frame.pack(fill=tk.X)
         ttk.Label(search_frame, text="Поиск:").pack(side=tk.LEFT)
         self.v_search = tk.StringVar()
-        ent = ttk.Entry(search_frame, textvariable=self.v_search, width=30)
-        ent.pack(side=tk.LEFT, padx=6)
-        ent.bind("<KeyRelease>", lambda e: self._refresh_accounts())
-        ttk.Button(search_frame, text="Обновить", command=self._refresh_accounts).pack(side=tk.LEFT, padx=4)
-        ttk.Button(search_frame, text="Удалить выбранный", command=self.on_delete_account).pack(side=tk.RIGHT)
+        ent = ttk.Entry(search_frame, textvariable=self.v_search, width=22)
+        ent.pack(side=tk.LEFT, padx=4)
+        ent.bind("<KeyRelease>", self._on_search_key)
+        ttk.Label(search_frame, text="Статус:").pack(side=tk.LEFT)
+        self.v_filter_status = tk.StringVar(value="Все статусы")
+        self.cmb_filter_status = ttk.Combobox(
+            search_frame, textvariable=self.v_filter_status, width=15, state="readonly",
+            values=["Все статусы", STATUS_FREE, STATUS_RESERVED, STATUS_SOLD, STATUS_REFUNDED,
+                    STATUS_RENTED, STATUS_CHECK, STATUS_PROBLEM])
+        self.cmb_filter_status.pack(side=tk.LEFT, padx=3)
+        self.cmb_filter_status.bind("<<ComboboxSelected>>", lambda e: self._refresh_accounts())
+        ttk.Label(search_frame, text="Лот:").pack(side=tk.LEFT, padx=(3, 0))
+        self.v_filter_lot = tk.StringVar(value="Все лоты")
+        self.cmb_filter_lot = ttk.Combobox(search_frame, textvariable=self.v_filter_lot,
+                                           values=["Все лоты"], width=14, state="readonly")
+        self.cmb_filter_lot.pack(side=tk.LEFT, padx=3)
+        self.cmb_filter_lot.bind("<<ComboboxSelected>>", lambda e: self._refresh_accounts())
+        ttk.Button(search_frame, text="Обновить", command=self._refresh_accounts).pack(side=tk.LEFT, padx=3)
+        ttk.Button(search_frame, text="Удалить выбранные", command=self.on_delete_account).pack(side=tk.RIGHT)
 
         ops_frame = ttk.Frame(parent, padding=(0, 2))
         ops_frame.pack(fill=tk.X)
         ttk.Button(ops_frame, text="Вернуть в продажу", command=self.on_return_to_sale).pack(side=tk.LEFT, padx=2)
+        ttk.Button(ops_frame, text="Изменить статус", command=self.on_bulk_status).pack(side=tk.LEFT, padx=2)
+        ttk.Button(ops_frame, text="Сменить лот", command=self.on_bulk_lot).pack(side=tk.LEFT, padx=2)
         ttk.Button(ops_frame, text="Удалить проданные", command=self.on_delete_sold).pack(side=tk.LEFT, padx=2)
-        ttk.Button(ops_frame, text="Экспорт CSV", command=self.on_export_csv).pack(side=tk.LEFT, padx=2)
+        ops_frame2 = ttk.Frame(parent, padding=(0, 2))
+        ops_frame2.pack(fill=tk.X)
+        ttk.Button(ops_frame2, text="Экспорт без паролей", command=self.on_export_csv_safe).pack(side=tk.LEFT, padx=2)
+        ttk.Button(ops_frame2, text="Экспорт CSV", command=self.on_export_csv).pack(side=tk.LEFT, padx=2)
+        ttk.Button(ops_frame2, text="Проверить свободные", command=self.on_check_free_accounts).pack(side=tk.LEFT, padx=2)
+        self.check_progress_var = tk.StringVar(value="")
+        ttk.Label(ops_frame2, textvariable=self.check_progress_var, foreground=theme.MUTED).pack(side=tk.RIGHT, padx=4)
 
         self.stock_var = tk.StringVar(value="Остатки: склад пуст")
         ttk.Label(parent, textvariable=self.stock_var, wraplength=980,
-                  foreground="#334").pack(anchor="w", pady=(4, 2))
+                  foreground=theme.TEXT).pack(anchor="w", pady=(4, 2))
 
         columns = ("id", "lot_key", "login", "email", "sg", "status", "note")
-        self.tree = ttk.Treeview(parent, columns=columns, show="headings", height=6)
+        self.tree = ttk.Treeview(parent, columns=columns, show="headings", height=6,
+                                 selectmode="extended")
         headers = {"id": "ID", "lot_key": "Ключ лота", "login": "Логин",
                    "email": "Почта", "sg": "Steam Guard", "status": "Статус", "note": "Заметка"}
+        self._account_headers = headers
+        self._account_sort_col = "id"
+        self._account_sort_rev = False
+        self._search_after = None
         widths = {"id": 45, "lot_key": 130, "login": 150, "email": 160, "sg": 95,
                   "status": 105, "note": 180}
         for col in columns:
-            self.tree.heading(col, text=headers[col])
+            self.tree.heading(col, text=headers[col],
+                              command=lambda c=col: self._sort_accounts(c))
             self.tree.column(col, width=widths[col], anchor="w")
         self.tree.pack(fill=tk.BOTH, expand=True, pady=4)
         self.tree.bind("<<TreeviewSelect>>", lambda e: self._update_account_card())
@@ -367,6 +509,7 @@ class FunPayBotApp(tk.Tk):
 
     def on_import_text(self):
         win = tk.Toplevel(self)
+        win.configure(bg=theme.BG)
         win.title("Импорт из текста")
         win.geometry("640x460")
         ttk.Label(win, padding=8,
@@ -433,14 +576,33 @@ class FunPayBotApp(tk.Tk):
             iid: tuple(str(v) for v in self.tree.item(iid, "values"))
             for iid in self.tree.get_children()
         }
+        status_filter = getattr(self, "v_filter_status", None)
+        lot_filter = getattr(self, "v_filter_lot", None)
+        accounts = self.storage.list_accounts_summary(
+            self.v_search.get().strip(),
+            status_filter.get() if status_filter is not None else "",
+            lot_filter.get() if lot_filter is not None else "",
+        )
+        sort_col = getattr(self, "_account_sort_col", "id")
+        sort_rev = getattr(self, "_account_sort_rev", False)
+        key_map = {
+            "id": lambda a: int(a["id"]),
+            "lot_key": lambda a: str(a.get("lot_key") or "").lower(),
+            "login": lambda a: str(a.get("login") or "").lower(),
+            "email": lambda a: str(a.get("email") or "").lower(),
+            "sg": lambda a: bool(a.get("steam_guard_present")),
+            "status": lambda a: str(a.get("status") or "").lower(),
+            "note": lambda a: str(a.get("note") or "").lower(),
+        }
+        accounts.sort(key=key_map.get(sort_col, key_map["id"]), reverse=sort_rev)
         desired_ids = []
-        for acc in self.storage.all(self.v_search.get().strip()):
+        for acc in accounts:
             iid = str(acc["id"])
             desired_ids.append(iid)
             values = (
                 str(acc["id"]), str(acc["lot_key"]), str(acc["login"]),
                 str(acc.get("email") or ""),
-                "да" if (acc.get("steam_guard") or "").strip() else "нет",
+                "да" if acc.get("steam_guard_present") else "нет",
                 str(acc["status"]), str(acc["note"] or ""),
             )
             if iid in existing:
@@ -453,6 +615,12 @@ class FunPayBotApp(tk.Tk):
             if iid not in desired:
                 self.tree.delete(iid)
         counts = self.storage.stock_counts()
+        if hasattr(self, "cmb_filter_lot"):
+            lot_values = ["Все лоты"] + [str(item["lot_key"]) for item in counts]
+            if list(self.cmb_filter_lot["values"]) != lot_values:
+                self.cmb_filter_lot["values"] = lot_values
+            if self.v_filter_lot.get() not in lot_values:
+                self.v_filter_lot.set("Все лоты")
         if not counts:
             stock_text = "Остатки: склад пуст"
         else:
@@ -470,9 +638,43 @@ class FunPayBotApp(tk.Tk):
             self.stock_var.set(stock_text)
         self._update_account_card()
 
+    def _on_search_key(self, _event=None):
+        if self._search_after is not None:
+            try:
+                self.after_cancel(self._search_after)
+            except Exception:  # noqa: BLE001
+                pass
+        self._search_after = self.after(250, self._run_debounced_search)
+
+    def _run_debounced_search(self):
+        self._search_after = None
+        self._refresh_accounts()
+
+    def _sort_accounts(self, col):
+        if self._account_sort_col == col:
+            self._account_sort_rev = not self._account_sort_rev
+        else:
+            self._account_sort_col = col
+            self._account_sort_rev = False
+        for key, title in self._account_headers.items():
+            arrow = ""
+            if key == col:
+                arrow = " ▼" if self._account_sort_rev else " ▲"
+            self.tree.heading(key, text=title + arrow)
+        self._refresh_accounts()
+
+    def _selected_account_ids(self):
+        ids = []
+        for iid in self.tree.selection():
+            try:
+                ids.append(int(iid))
+            except (TypeError, ValueError):
+                continue
+        return ids
+
     def _selected_account_id(self):
         selected = self.tree.selection()
-        if not selected:
+        if len(selected) != 1:
             return None
         try:
             return int(selected[0])
@@ -482,9 +684,13 @@ class FunPayBotApp(tk.Tk):
     def _update_account_card(self):
         if not hasattr(self, "card_vars"):
             return
+        selected = self.tree.selection()
         account_id = self._selected_account_id()
         if account_id is None:
-            self.card_vars["title"].set("Выберите аккаунт в списке")
+            if len(selected) > 1:
+                self.card_vars["title"].set(f"Выбрано аккаунтов: {len(selected)}")
+            else:
+                self.card_vars["title"].set("Выберите один аккаунт в списке")
             for key in ("login", "password", "email", "sg", "status", "check", "rent"):
                 self.card_vars[key].set("")
             return
@@ -535,6 +741,7 @@ class FunPayBotApp(tk.Tk):
         if not paths:
             return
         win = tk.Toplevel(self)
+        win.configure(bg=theme.BG)
         win.title("Импорт maFile")
         win.geometry("620x260")
         ttk.Label(win, padding=8, text="Ключ лота для импортируемых аккаунтов:").pack(anchor="w")
@@ -544,7 +751,7 @@ class FunPayBotApp(tk.Tk):
         password_var = tk.StringVar(value=self.v_password.get())
         ttk.Entry(win, textvariable=password_var, width=40, show="*").pack(padx=8, anchor="w")
         ttk.Label(
-            win, padding=8, foreground="#555",
+            win, padding=8, foreground=theme.MUTED,
             text=f"Выбрано файлов: {len(paths)}. Из maFile берутся логин, shared_secret "
                  "и identity_secret. Пароль в maFile обычно отсутствует.",
         ).pack(anchor="w")
@@ -642,6 +849,7 @@ class FunPayBotApp(tk.Tk):
         if not acc:
             return
         win = tk.Toplevel(self)
+        win.configure(bg=theme.BG)
         win.title(f"Редактирование аккаунта №{account_id}")
         win.geometry("620x430")
         fields = [
@@ -700,6 +908,76 @@ class FunPayBotApp(tk.Tk):
         self.log.info(f"Удалено аккаунтов: {len(selected)}")
         self._refresh_accounts()
 
+    def _ask_choice(self, title, prompt, values, initial=None):
+        win = tk.Toplevel(self)
+        win.configure(bg=theme.BG)
+        win.title(title)
+        win.transient(self)
+        win.resizable(False, False)
+        var = tk.StringVar(value=initial if initial in values else values[0])
+        ttk.Label(win, text=prompt, padding=10).pack(anchor="w")
+        ttk.Combobox(win, textvariable=var, values=values, state="readonly", width=30).pack(
+            padx=10, pady=4, fill=tk.X)
+        result = {}
+        def ok():
+            result["value"] = var.get()
+            win.destroy()
+        btns = ttk.Frame(win, padding=8)
+        btns.pack(fill=tk.X)
+        ttk.Button(btns, text="Отмена", command=win.destroy).pack(side=tk.RIGHT, padx=4)
+        ttk.Button(btns, text="OK", command=ok).pack(side=tk.RIGHT)
+        win.bind("<Return>", lambda e: ok())
+        win.bind("<Escape>", lambda e: win.destroy())
+        win.grab_set()
+        self.wait_window(win)
+        return result.get("value")
+
+    def on_bulk_status(self):
+        ids = self._selected_account_ids()
+        if not ids:
+            messagebox.showinfo("Статус", "Выберите один или несколько аккаунтов.")
+            return
+        values = [STATUS_FREE, STATUS_RESERVED, STATUS_SOLD, STATUS_REFUNDED,
+                  STATUS_RENTED, STATUS_CHECK, STATUS_PROBLEM]
+        new_status = self._ask_choice("Изменить статус",
+                                      f"Новый статус для {len(ids)} аккаунтов:", values)
+        if not new_status:
+            return
+        for account_id in ids:
+            self.storage.set_status(account_id, new_status)
+        self.log.info(f"Статус «{new_status}» установлен для аккаунтов: {len(ids)}")
+        self._refresh_accounts()
+
+    def on_bulk_lot(self):
+        ids = self._selected_account_ids()
+        if not ids:
+            messagebox.showinfo("Сменить лот", "Выберите один или несколько аккаунтов.")
+            return
+        lot = simpledialog.askstring("Сменить лот", f"Новый ключ лота для {len(ids)} аккаунтов:",
+                                     parent=self)
+        if lot is None or not lot.strip():
+            return
+        for account_id in ids:
+            self.storage.update_account(account_id, lot_key=lot.strip())
+        self.log.info(f"Лот «{lot.strip()}» установлен для аккаунтов: {len(ids)}")
+        self._refresh_accounts()
+
+    def on_export_csv_safe(self):
+        path = filedialog.asksaveasfilename(
+            title="Экспорт склада без паролей", defaultextension=".csv",
+            initialfile="accounts-safe-export.csv", filetypes=[("CSV файлы", "*.csv")],
+        )
+        if not path:
+            return
+        try:
+            with open(path, "w", encoding="utf-8-sig", newline="") as f:
+                f.write(export_csv_safe(self.storage.list_accounts_summary()))
+            self.log.info(f"Безопасный экспорт склада: {path}")
+            messagebox.showinfo("Экспорт", f"Сохранено без паролей и секретов:\n{path}")
+        except Exception as exc:  # noqa: BLE001
+            self.log.error(f"Ошибка безопасного экспорта: {exc}")
+            messagebox.showerror("Ошибка", f"Не удалось сохранить CSV:\n{exc}")
+
     def on_return_to_sale(self):
         selected = self.tree.selection()
         if not selected:
@@ -710,8 +988,53 @@ class FunPayBotApp(tk.Tk):
         self.log.info(f"Возвращено в продажу аккаунтов: {len(selected)}")
         self._refresh_accounts()
 
+    def _on_account_check_done_threadsafe(self, _result=None):
+        self._ui_queue.put(self._account_check_progress_tick)
+
+    def _account_check_progress_tick(self):
+        if self._check_progress_total <= 0:
+            return
+        self._check_progress_done += 1
+        total = self._check_progress_total
+        if self._check_progress_done >= total:
+            done = self._check_progress_done
+            self._check_progress_total = 0
+            self._check_progress_done = 0
+            self.check_progress_var.set(f"Проверка завершена: {done}")
+            self._refresh_accounts()
+        else:
+            self.check_progress_var.set(
+                f"Проверка: {self._check_progress_done}/{total}")
+
+    def on_check_free_accounts(self):
+        if getattr(self, "_check_progress_total", 0) > 0:
+            messagebox.showinfo("Проверка аккаунтов", "Проверка уже выполняется.")
+            return
+        accounts = self.storage.list_accounts_summary(status=STATUS_FREE)
+        ids = [int(acc["id"]) for acc in accounts]
+        if not ids:
+            messagebox.showinfo("Проверка аккаунтов", "Свободных аккаунтов нет.")
+            return
+        self._check_progress_total = len(ids)
+        self._check_progress_done = 0
+        self.check_progress_var.set(f"Проверка: 0/{len(ids)}")
+        accepted = 0
+        for account_id in ids:
+            if self.engine.request_account_check(
+                    account_id, change_password=False, reason="manual",
+                    on_done=self._on_account_check_done_threadsafe):
+                accepted += 1
+        if accepted == 0:
+            self._check_progress_total = 0
+            self._check_progress_done = 0
+            self.check_progress_var.set("")
+            messagebox.showinfo("Проверка аккаунтов", "Все выбранные аккаунты уже проверяются.")
+            return
+        self._check_progress_total = accepted
+        self.log.info(f"Запущена проверка свободных аккаунтов: {accepted}")
+
     def on_delete_sold(self):
-        sold = [a for a in self.storage.all() if a["status"] == STATUS_SOLD]
+        sold = self.storage.list_accounts_summary(status=STATUS_SOLD)
         if not sold:
             messagebox.showinfo("Удаление проданных", "Проданных аккаунтов нет.")
             return
@@ -767,14 +1090,40 @@ class FunPayBotApp(tk.Tk):
         self.rentals_tree.configure(yscrollcommand=scroll.set)
         scroll.pack(side=tk.RIGHT, fill=tk.Y)
 
+    def _sync_treeview(self, tree, rows):
+        """Обновляет Treeview построчно, не удаляя и не пересоздавая существующие строки."""
+        existing = {
+            iid: tuple(str(v) for v in tree.item(iid, "values"))
+            for iid in tree.get_children()
+        }
+        desired_ids = []
+        for iid, values in rows:
+            iid = str(iid)
+            desired_ids.append(iid)
+            values_str = tuple(str(v) for v in values)
+            if iid in existing:
+                if existing[iid] != values_str:
+                    tree.item(iid, values=values)
+            else:
+                tree.insert("", tk.END, iid=iid, values=values)
+        desired = set(desired_ids)
+        for iid in list(existing):
+            if iid not in desired:
+                tree.delete(iid)
+        for index, iid in enumerate(desired_ids):
+            try:
+                if int(tree.index(iid)) != index:
+                    tree.move(iid, "", index)
+            except Exception:  # noqa: BLE001
+                pass
+
     def _refresh_rentals(self):
         if not hasattr(self, "rentals_tree"):
             return
-        for item in self.rentals_tree.get_children():
-            self.rentals_tree.delete(item)
         rentals = self.storage.list_rentals(200)
         active_count = 0
         now = time.time()
+        rows = []
         for rental in rentals:
             is_active = rental.get("status") == RENTAL_ACTIVE
             if is_active:
@@ -786,13 +1135,16 @@ class FunPayBotApp(tk.Tk):
                     left = format_duration_minutes(max(1, minutes_left)) if minutes_left > 0 else "меньше мин."
                 except (TypeError, ValueError, OverflowError):
                     left = ""
-            self.rentals_tree.insert("", tk.END, iid=str(rental["id"]), values=(
+            rows.append((str(rental["id"]), (
                 rental["id"], rental.get("order_id") or "", rental.get("lot_key") or "",
                 rental.get("account_login") or "", rental.get("buyer") or "",
                 format_ts(rental.get("started_at")), format_ts(rental.get("ends_at")),
                 left, rental.get("status") or "",
-            ))
-        self.rentals_var.set(f"Активных аренд: {active_count}  (показано записей: {len(rentals)})")
+            )))
+        self._sync_treeview(self.rentals_tree, rows)
+        rentals_text = f"Активных аренд: {active_count}  (показано записей: {len(rentals)})"
+        if self.rentals_var.get() != rentals_text:
+            self.rentals_var.set(rentals_text)
 
     def _selected_rental(self):
         selected = self.rentals_tree.selection()
@@ -871,8 +1223,7 @@ class FunPayBotApp(tk.Tk):
         scroll.pack(side=tk.RIGHT, fill=tk.Y)
 
     def _refresh_orders(self):
-        for item in self.orders_tree.get_children():
-            self.orders_tree.delete(item)
+        rows = []
         for order in self.storage.list_orders(200):
             created = ""
             if order.get("created_at"):
@@ -885,18 +1236,21 @@ class FunPayBotApp(tk.Tk):
             except (TypeError, ValueError):
                 price = "0.00"
             kind = "аренда" if order.get("order_kind") == "rent" else "продажа"
-            self.orders_tree.insert("", tk.END, values=(
+            rows.append((str(order["id"]), (
                 order["order_id"], kind, created, order.get("buyer") or "",
                 order.get("lot_key") or "", order.get("account_login") or "",
                 price, order.get("status") or "",
-            ))
+            )))
+        self._sync_treeview(self.orders_tree, rows)
         stats = self.storage.stats()
-        self.stats_var.set(
+        stats_text = (
             f"Сегодня: продаж {stats['today_sales_count']} (сумма {stats['today_sales_revenue']:.2f}), "
             f"аренд {stats['today_rent_count']} (сумма {stats['today_rent_revenue']:.2f})  |  "
             f"Всего: продаж {stats['total_sales_count']} ({stats['total_sales_revenue']:.2f}), "
             f"аренд {stats['total_rent_count']} ({stats['total_rent_revenue']:.2f})"
         )
+        if self.stats_var.get() != stats_text:
+            self.stats_var.set(stats_text)
 
     # ---------- Вкладка «Настройки» ----------
     def _build_settings_tab(self):
@@ -927,6 +1281,7 @@ class FunPayBotApp(tk.Tk):
         self.s_minimize_tray = tk.BooleanVar()
         self.s_autostart = tk.BooleanVar()
         self.s_github_repo = tk.StringVar()
+        self.s_update_on_startup = tk.BooleanVar()
         # Аренда
         self.s_reminder_1 = tk.StringVar()
         self.s_reminder_2 = tk.StringVar()
@@ -946,6 +1301,13 @@ class FunPayBotApp(tk.Tk):
 
         wrapper = ttk.Frame(self.tab_settings)
         wrapper.pack(fill=tk.BOTH, expand=True)
+        self.settings_body = wrapper
+        self.settings_resize_placeholder = ttk.Label(
+            self.tab_settings, text="Изменение размера…", foreground=theme.MUTED)
+        self._settings_body_fitted = False
+        self._settings_resize_after = None
+        self._settings_resizing = False
+        self.tab_settings.bind("<Configure>", self._on_settings_frame_configure, add="+")
         sub = ttk.Notebook(wrapper)
         sub.pack(fill=tk.BOTH, expand=True)
         tab_main = ttk.Frame(sub, padding=10)
@@ -986,12 +1348,13 @@ class FunPayBotApp(tk.Tk):
         check_frame = ttk.Frame(tab_main)
         check_frame.grid(row=8, column=0, columnspan=2, sticky="w", pady=(10, 2))
         ttk.Button(check_frame, text="Проверить подключение",
-                   command=self.on_test_connection).pack(side=tk.LEFT)
-        ttk.Label(check_frame, text=f"Версия: {APP_TITLE}", foreground="#555").pack(side=tk.LEFT, padx=12)
+                   command=self.on_test_connection,
+                   style="Accent.TButton").pack(side=tk.LEFT)
+        ttk.Label(check_frame, text=f"Версия: {APP_TITLE}", foreground=theme.MUTED).pack(side=tk.LEFT, padx=12)
         ttk.Label(tab_main,
                   text="Пароли, Steam Guard секреты и золотой ключ шифруются Windows DPAPI "
                        "и не покидают этот компьютер.",
-                  foreground="#666").grid(row=9, column=0, columnspan=2, sticky="w", pady=4)
+                  foreground=theme.MUTED).grid(row=9, column=0, columnspan=2, sticky="w", pady=4)
 
         # --- Выдача и склад ---
         ttk.Label(
@@ -1119,7 +1482,7 @@ class FunPayBotApp(tk.Tk):
         self.bonus_rules_tree.configure(yscrollcommand=rules_scroll.set)
         rules_scroll.pack(side=tk.RIGHT, fill=tk.Y)
         ttk.Label(
-            rules_frame, foreground="#666",
+            rules_frame, foreground=theme.MUTED,
             text="Выберите существующий лот из списка и укажите, сколько часов добавить к аренде за отзыв. "
                  "Если лота нет в таблице — используется бонус по умолчанию. Условие оценки берётся из «Давать бонус за».",
         ).pack(anchor="w", pady=(4, 0))
@@ -1131,7 +1494,7 @@ class FunPayBotApp(tk.Tk):
         self.t_review_bonus_text = tk.Text(tab_reviews, height=3, width=95)
         self.t_review_bonus_text.grid(row=8, column=0, sticky="we", pady=2)
         ttk.Label(
-            tab_reviews, foreground="#666",
+            tab_reviews, foreground=theme.MUTED,
             text="Автоответ и бонус срабатывают один раз на заказ. Бонус продлевает только активную аренду; "
                  "если в тексте автоответа нет подстановок бонуса или срока, бот допишет фразу о продлении.",
         ).grid(row=9, column=0, sticky="w", pady=6)
@@ -1149,7 +1512,7 @@ class FunPayBotApp(tk.Tk):
                   self.s_imap_host, width=40)
         add_entry(tab_checks, 4, "Порт IMAP:", self.s_imap_port, width=8)
         ttk.Label(
-            tab_checks, foreground="#555", wraplength=880, justify=tk.LEFT,
+            tab_checks, foreground=theme.MUTED, wraplength=880, justify=tk.LEFT,
             text="Поддерживаются Mail.ru, Яндекс, Gmail, Outlook/Hotmail, Rambler и другие домены "
                  "(если IMAP-сервер не определился — укажите его вручную). Для Gmail/Яндекс может "
                  "потребоваться пароль приложения. При неудачной проверке аккаунт получает статус "
@@ -1158,7 +1521,7 @@ class FunPayBotApp(tk.Tk):
                  "или подтверждение в приложении, автосмена не сработает и аккаунт останется на проверке.",
         ).grid(row=5, column=0, columnspan=2, sticky="w", pady=8)
         ttk.Label(
-            tab_checks, foreground="#666", wraplength=880, justify=tk.LEFT,
+            tab_checks, foreground=theme.MUTED, wraplength=880, justify=tk.LEFT,
             text="Steam Guard в карточке показывается как «да», если в аккаунте указан shared_secret "
                  "(вручную или из maFile), и как «нет», если секрета нет.",
         ).grid(row=6, column=0, columnspan=2, sticky="w", pady=4)
@@ -1194,7 +1557,7 @@ class FunPayBotApp(tk.Tk):
         ttk.Label(work_frame, text="до (ЧЧ:ММ):").pack(side=tk.LEFT, padx=(12, 0))
         ttk.Entry(work_frame, textvariable=self.s_work_end, width=8).pack(side=tk.LEFT, padx=6)
         ttk.Label(work_frame, text="(поддерживается ночной интервал, например 22:00–08:00)",
-                  foreground="#666").pack(side=tk.LEFT, padx=8)
+                  foreground=theme.MUTED).pack(side=tk.LEFT, padx=8)
         ttk.Label(tab_replies, text="Ответ вне рабочих часов (пусто = не отвечать):").grid(
             row=8, column=0, sticky="w", pady=(6, 2))
         self.t_night_reply = tk.Text(tab_replies, height=2, width=90)
@@ -1214,7 +1577,7 @@ class FunPayBotApp(tk.Tk):
             tab_notify,
             text="Приходят уведомления о заказах, низком остатке, возвратах и сводка.\n"
                  "Команды владельца: /status, /stock, /sales, /rentals, /help (только из указанного чата).",
-            foreground="#555",
+            foreground=theme.MUTED,
         ).grid(row=3, column=0, columnspan=2, sticky="w", pady=6)
         ttk.Checkbutton(tab_notify, text="Уведомления в Lolka включены (входящий вебхук)",
                         variable=self.s_lolka_enabled).grid(row=4, column=0, columnspan=2, sticky="w", pady=4)
@@ -1227,9 +1590,9 @@ class FunPayBotApp(tk.Tk):
                    command=self.on_test_lolka).pack(side=tk.LEFT)
         ttk.Label(lolka_test_row,
                   text="Настройки канала в Lolka → Интеграция → Вебхуки → Новый вебхук → Копировать URL",
-                  foreground="#666").pack(side=tk.LEFT, padx=8)
+                  foreground=theme.MUTED).pack(side=tk.LEFT, padx=8)
         ttk.Label(
-            tab_notify, foreground="#555", wraplength=860, justify=tk.LEFT,
+            tab_notify, foreground=theme.MUTED, wraplength=860, justify=tk.LEFT,
             text="Ссылка вебхука работает как пароль: хранится в config.json в зашифрованном виде "
                  "и не пишется в журнал. Через Lolka приходят только уведомления; команды "
                  "/status, /stock, /sales, /rentals, /help остаются в Telegram.",
@@ -1254,7 +1617,7 @@ class FunPayBotApp(tk.Tk):
                  "backup_codes, region, lot_key) или .xlsx.\n"
                  "Дубли по логину внутри лота пропускаются. Обработанные файлы переносятся "
                  "в processed, ошибочные — в error.",
-            foreground="#555", wraplength=820, justify=tk.LEFT,
+            foreground=theme.MUTED, wraplength=820, justify=tk.LEFT,
         ).grid(row=2, column=0, columnspan=2, sticky="w", pady=6)
         ttk.Checkbutton(tab_import, text="Сворачивать окно в трей при сворачивании",
                         variable=self.s_minimize_tray).grid(row=3, column=0, columnspan=2, sticky="w", pady=4)
@@ -1266,23 +1629,31 @@ class FunPayBotApp(tk.Tk):
             row=0, column=0, sticky="w", pady=4)
         ttk.Entry(upd_frame, textvariable=self.s_github_repo, width=46).grid(
             row=0, column=1, sticky="w", padx=6, pady=4)
-        self.btn_update_settings = ttk.Button(upd_frame, text="Проверить обновления",
+        ttk.Checkbutton(upd_frame, text="Проверять обновления при запуске",
+                        variable=self.s_update_on_startup).grid(
+            row=1, column=0, columnspan=2, sticky="w", pady=(4, 2))
+        upd_buttons = ttk.Frame(upd_frame)
+        upd_buttons.grid(row=2, column=0, columnspan=2, sticky="w", pady=(2, 2))
+        self.btn_update_settings = ttk.Button(upd_buttons, text="Проверить обновления",
                                               command=self.on_check_updates)
-        self.btn_update_settings.grid(row=1, column=0, columnspan=2, sticky="w", pady=(4, 2))
+        self.btn_update_settings.pack(side=tk.LEFT)
+        ttk.Button(upd_buttons, text="Открыть релизы GitHub",
+                   command=self.on_open_releases).pack(side=tk.LEFT, padx=6)
         ttk.Label(
-            upd_frame, foreground="#666", wraplength=780, justify=tk.LEFT,
+            upd_frame, foreground=theme.MUTED, wraplength=780, justify=tk.LEFT,
             text="Приложение проверит последний релиз на GitHub и при наличии новой версии "
                  "скачает FunPay.exe, сверит SHA-256 и перезапустится. "
                  "Обновление устанавливается только в собранной версии FunPay.exe.",
-        ).grid(row=2, column=0, columnspan=2, sticky="w", pady=(2, 0))
+        ).grid(row=3, column=0, columnspan=2, sticky="w", pady=(2, 0))
         ttk.Label(tab_import, text=f"{APP_TITLE}: спасибо, что пользуетесь приложением.",
-                  foreground="#666").grid(row=6, column=0, sticky="w", pady=(10, 0))
+                  foreground=theme.MUTED).grid(row=6, column=0, sticky="w", pady=(10, 0))
 
         save_row = ttk.Frame(wrapper, padding=(0, 8, 0, 0))
         save_row.pack(fill=tk.X)
-        ttk.Button(save_row, text="Сохранить настройки", command=self.on_save_settings).pack(side=tk.LEFT)
+        ttk.Button(save_row, text="Сохранить настройки", command=self.on_save_settings,
+                   style="Accent.TButton").pack(side=tk.LEFT)
         ttk.Label(save_row, text="Настройки сохраняются в data/config.json и никуда не отправляются.",
-                  foreground="#666").pack(side=tk.LEFT, padx=10)
+                  foreground=theme.MUTED).pack(side=tk.LEFT, padx=10)
 
     def _set_text(self, widget, value):
         widget.delete("1.0", tk.END)
@@ -1345,6 +1716,7 @@ class FunPayBotApp(tk.Tk):
             autostart_state = bool(s.get("autostart"))
         self.s_autostart.set(autostart_state)
         self.s_github_repo.set(s.get("github_repo") or updater_mod.DEFAULT_GITHUB_REPO)
+        self.s_update_on_startup.set(bool(s.get("check_updates_on_startup")))
         for widget, key in ((self.t_delivery, "delivery_template"),
                             (self.t_auto_reply, "auto_reply_text"),
                             (self.t_sold_out, "sold_out_text"),
@@ -1639,6 +2011,7 @@ class FunPayBotApp(tk.Tk):
             "lolka_enabled": lolka_enabled,
             "lolka_webhook_url": lolka_webhook_url,
             "github_repo": github_repo,
+            "check_updates_on_startup": bool(self.s_update_on_startup.get()),
             "daily_summary_enabled": bool(self.s_daily_summary.get()),
             "daily_summary_hour": daily_hour,
             "minimize_to_tray": bool(self.s_minimize_tray.get()),
@@ -1698,8 +2071,40 @@ class FunPayBotApp(tk.Tk):
         if getattr(self, "btn_update", None) is not None:
             self.btn_update.configure(text=text if busy else "Обновления")
 
-    def on_check_updates(self):
+    def _update_block_reason(self) -> str:
+        reasons = []
+        if getattr(self, "engine", None) is not None and self.engine.running:
+            reasons.append("движок запущен")
+        try:
+            active = self.storage.count_active_rentals()
+        except Exception:  # noqa: BLE001
+            active = 0
+        if active > 0:
+            reasons.append(f"активных аренд: {active}")
+        return ", ".join(reasons)
+
+    def on_open_releases(self):
+        repo_raw = (self.s_github_repo.get().strip()
+                    if hasattr(self, "s_github_repo") else "")
+        try:
+            repo = updater_mod.normalize_github_repo(repo_raw or updater_mod.DEFAULT_GITHUB_REPO)
+        except ValueError as exc:
+            messagebox.showwarning("Обновление", f"Репозиторий GitHub: {exc}")
+            return
+        if repo:
+            webbrowser.open(f"https://github.com/{repo}/releases")
+
+    def on_check_updates(self, silent=False):
         if getattr(self, "_update_busy", False):
+            return
+        block_reason = self._update_block_reason()
+        if block_reason:
+            self.log.warn(f"Обновление отложено: {block_reason}")
+            if not silent:
+                messagebox.showwarning(
+                    "Обновление",
+                    "Обновление можно проверять и устанавливать только когда движок "
+                    f"остановлен и нет активных аренд ({block_reason}).")
             return
         repo_raw = (self.s_github_repo.get().strip()
                     if hasattr(self, "s_github_repo") else "")
@@ -1708,6 +2113,7 @@ class FunPayBotApp(tk.Tk):
         except ValueError as exc:
             messagebox.showwarning("Обновление", f"Репозиторий GitHub: {exc}")
             return
+        self._update_silent = bool(silent)
         self._set_update_busy(True, "Проверка…")
         self.log.info(f"Проверка обновлений GitHub: {repo}")
 
@@ -1721,18 +2127,26 @@ class FunPayBotApp(tk.Tk):
         threading.Thread(target=worker, name="CheckUpdates", daemon=True).start()
 
     def _handle_update_result(self, kind, payload, message):
+        if kind == "progress":
+            done, total = payload
+            percent = int(done * 100 / total) if total else 0
+            if getattr(self, "_update_busy", False):
+                self.btn_update.configure(text=f"Скачивание {percent}%")
+            return
         if kind == "error":
             self._set_update_busy(False)
             self.log.error(f"Обновление: {message}")
-            messagebox.showerror("Обновление", message)
+            if not getattr(self, "_update_silent", False):
+                messagebox.showerror("Обновление", message)
             return
         if kind == "check":
             info = payload
             if info is None:
                 self._set_update_busy(False)
                 self.log.info(f"Обновление: установлена последняя версия {APP_VERSION}")
-                messagebox.showinfo("Обновление",
-                                    f"Установлена последняя версия: FunPay {APP_VERSION}.")
+                if not getattr(self, "_update_silent", False):
+                    messagebox.showinfo("Обновление",
+                                        f"Установлена последняя версия: FunPay {APP_VERSION}.")
                 return
             self._handle_update_available(info)
             return
@@ -1747,6 +2161,8 @@ class FunPayBotApp(tk.Tk):
         if len(notes) > 1200:
             notes = notes[:1200].rstrip() + "…"
         details = f"Доступна новая версия: {info.version} (сейчас {APP_VERSION})."
+        if info.release_url:
+            details += f"\nСтраница релиза: {info.release_url}"
         if notes:
             details += f"\n\n{notes}"
         if not getattr(sys, "frozen", False):
@@ -1773,7 +2189,9 @@ class FunPayBotApp(tk.Tk):
 
         def worker():
             try:
-                staged = updater_mod.prepare_update(info, updates_dir)
+                def progress(done, total):
+                    self._update_results.put(("progress", (done, total), ""))
+                staged = updater_mod.prepare_update(info, updates_dir, progress=progress)
                 self._update_results.put(("downloaded", (staged, info), ""))
             except Exception as exc:  # noqa: BLE001
                 self._update_results.put(("error", None, str(exc)))
@@ -1783,6 +2201,14 @@ class FunPayBotApp(tk.Tk):
     def _install_update(self, staged_exe, info):
         if not getattr(sys, "frozen", False):
             self._set_update_busy(False)
+            return
+        block_reason = self._update_block_reason()
+        if block_reason:
+            self._set_update_busy(False)
+            messagebox.showwarning(
+                "Обновление",
+                "Установка отложена: остановите движок и дождитесь завершения аренд "
+                f"({block_reason}).")
             return
         try:
             updater_mod.launch_update_helper(staged_exe, sys.executable, os.getpid())
@@ -1803,10 +2229,12 @@ class FunPayBotApp(tk.Tk):
         self.txt_log.configure(yscrollcommand=scroll.set)
         scroll.pack(side=tk.RIGHT, fill=tk.Y)
         ttk.Button(self.tab_log, text="Очистить окно журнала", command=self._clear_log_window).pack(anchor="w", pady=4)
+        self._log_line_count = 0
         try:
             if os.path.isfile(LOG_PATH):
                 with open(LOG_PATH, "r", encoding="utf-8", errors="replace") as f:
-                    tail = f.readlines()[-200:]
+                    tail = f.readlines()[-500:]
+                self._log_line_count = len(tail)
                 self._append_log_lines([line.rstrip("\n") for line in tail])
         except Exception:  # noqa: BLE001
             pass
@@ -1817,15 +2245,19 @@ class FunPayBotApp(tk.Tk):
         self.txt_log.configure(state=tk.NORMAL)
         for line in lines:
             self.txt_log.insert(tk.END, line + "\n")
-        content = self.txt_log.get("1.0", tk.END).splitlines()
-        if len(content) > 1000:
-            self.txt_log.delete("1.0", f"{len(content) - 1000}.0")
+        self._log_line_count = getattr(self, "_log_line_count", 0) + len(lines)
+        limit = 500
+        if self._log_line_count > limit:
+            excess = self._log_line_count - limit
+            self.txt_log.delete("1.0", f"{excess + 1}.0")
+            self._log_line_count = limit
         self.txt_log.see(tk.END)
         self.txt_log.configure(state=tk.DISABLED)
 
     def _clear_log_window(self):
         self.txt_log.configure(state=tk.NORMAL)
         self.txt_log.delete("1.0", tk.END)
+        self._log_line_count = 0
         self.txt_log.configure(state=tk.DISABLED)
 
     def _poll_log(self):
@@ -1900,7 +2332,7 @@ class FunPayBotApp(tk.Tk):
             self.log.warn(f"Трей недоступен (установите pystray и Pillow): {exc}")
             return False
         try:
-            image = Image.new("RGB", (64, 64), "#1f6aa5")
+            image = Image.new("RGB", (64, 64), theme.SURFACE)
             draw = ImageDraw.Draw(image)
             draw.rectangle((14, 14, 50, 50), outline="white", width=4)
             draw.text((24, 23), "F", fill="white")
@@ -1932,9 +2364,33 @@ class FunPayBotApp(tk.Tk):
         except Exception:  # noqa: BLE001
             pass
 
+    def report_callback_exception(self, exc_type, exc_value, exc_tb):
+        append_error_log("".join(traceback.format_exception(exc_type, exc_value, exc_tb)))
+        try:
+            messagebox.showerror("Ошибка", f"Произошла ошибка: {exc_value}")
+        except Exception:  # noqa: BLE001
+            pass
+
     def _on_window_close(self):
         # Закрытие окна (крестик) всегда полностью завершает приложение.
         # В трей приложение сворачивается только кнопкой сворачивания.
+        if not self._force_exit:
+            active_rentals = 0
+            try:
+                active_rentals = self.storage.count_active_rentals()
+            except Exception:  # noqa: BLE001
+                pass
+            if self.engine.running or active_rentals > 0:
+                reasons = []
+                if self.engine.running:
+                    reasons.append("движок запущен")
+                if active_rentals > 0:
+                    reasons.append(f"активных аренд: {active_rentals}")
+                if not messagebox.askyesno(
+                        "Закрытие FunPay",
+                        f"Закрыть приложение? ({'; '.join(reasons)}). "
+                        "Активные аренды и обработка заказов могут прерваться."):
+                    return
         self.on_close()
 
     def _on_window_unmap(self, event):
@@ -1976,7 +2432,7 @@ class FunPayBotApp(tk.Tk):
 
     def on_close(self):
         self._force_exit = True
-        for attr in ("_poll_after", "_accounts_resize_after"):
+        for attr in ("_poll_after", "_accounts_resize_after", "_settings_resize_after", "_search_after"):
             after_id = getattr(self, attr, None)
             if after_id is not None:
                 try:
@@ -1985,8 +2441,12 @@ class FunPayBotApp(tk.Tk):
                     pass
                 setattr(self, attr, None)
         try:
+            self.settings.save()
+        except Exception:  # noqa: BLE001
+            pass
+        try:
             self.engine.stop()
-            self.engine.join(2)
+            self.engine.join(0.5)
         except Exception:  # noqa: BLE001
             pass
         try:
@@ -2031,6 +2491,9 @@ def main():
                 pass
         return
     if not autostart_mod.acquire_single_instance():
+        if autostart_mod.bring_existing_window_to_front(
+                f"{APP_TITLE} — автоматизация продаж"):
+            return
         try:
             root = tk.Tk()
             root.withdraw()
@@ -2039,6 +2502,7 @@ def main():
         except Exception:  # noqa: BLE001
             print("FunPay уже запущен.")
         return
+    install_error_handlers()
     app = FunPayBotApp()
     app.mainloop()
     # Гарантированно завершаем процесс даже при проблемах в фоновых потоках
