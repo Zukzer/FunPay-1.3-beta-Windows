@@ -80,6 +80,12 @@ class AccountStorage:
         self._lock = threading.RLock()
         self._conn = sqlite3.connect(db_path, check_same_thread=False)
         self._conn.row_factory = sqlite3.Row
+        try:
+            self._conn.execute("PRAGMA journal_mode=WAL")
+            self._conn.execute("PRAGMA synchronous=NORMAL")
+            self._conn.execute("PRAGMA busy_timeout=5000")
+        except sqlite3.Error:
+            pass
         self._create_table()
         self._migrate()
         self._create_extra_tables()
@@ -185,6 +191,12 @@ class AccountStorage:
                 )
                 """
             )
+            self._conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_accounts_lot_status ON accounts(lot_key, status)")
+            self._conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_orders_order_id ON orders(order_id)")
+            self._conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_rentals_status_ends ON rentals(status, ends_at)")
             if changed:
                 self._conn.commit()
             self._conn.commit()
@@ -231,51 +243,74 @@ class AccountStorage:
                 cells[4], cells[5], cells[6].strip())
 
     # ---------- Аккаунты ----------
-    def add(self, lot_key: str, login: str, password: str,
-            steam_guard: str = "", note: str = "", email: str = "",
-            email_password: str = "", backup_codes: str = "", region: str = "",
-            identity_secret: str = "") -> int:
+    _ACCOUNT_INSERT_SQL = (
+        "INSERT INTO accounts (lot_key, login, password, steam_guard, note, status, created_at,"
+        " email, email_password, backup_codes, region, identity_secret, updated_at)"
+        " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+    )
+
+    def _account_insert_params(self, lot_key: str, login: str, password: str,
+                               steam_guard: str, note: str, email: str,
+                               email_password: str, backup_codes: str, region: str,
+                               identity_secret: str = "", now: float | None = None):
         encrypted = self._encrypt_fields({
             "password": password, "steam_guard": (steam_guard or "").strip(),
             "email_password": email_password, "backup_codes": backup_codes,
             "identity_secret": (identity_secret or "").strip(),
         })
-        now = time.time()
+        now = time.time() if now is None else now
+        return (lot_key.strip(), login.strip(), encrypted["password"],
+                encrypted["steam_guard"], note or "", STATUS_FREE, now,
+                (email or "").strip(), encrypted["email_password"],
+                encrypted["backup_codes"], (region or "").strip(),
+                encrypted["identity_secret"], now)
+
+    def add(self, lot_key: str, login: str, password: str,
+            steam_guard: str = "", note: str = "", email: str = "",
+            email_password: str = "", backup_codes: str = "", region: str = "",
+            identity_secret: str = "") -> int:
+        params = self._account_insert_params(
+            lot_key, login, password, steam_guard, note, email,
+            email_password, backup_codes, region, identity_secret)
         with self._lock:
-            cur = self._conn.execute(
-                "INSERT INTO accounts (lot_key, login, password, steam_guard, note, status, created_at,"
-                " email, email_password, backup_codes, region, identity_secret, updated_at)"
-                " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                (lot_key.strip(), login.strip(), encrypted["password"],
-                 encrypted["steam_guard"], note or "", STATUS_FREE, now,
-                 (email or "").strip(), encrypted["email_password"],
-                 encrypted["backup_codes"], (region or "").strip(),
-                 encrypted["identity_secret"], now),
-            )
+            cur = self._conn.execute(self._ACCOUNT_INSERT_SQL, params)
             self._conn.commit()
             return cur.lastrowid
 
     def add_many(self, lot_key: str, rows, note: str = "") -> int:
-        """Добавляет список записей (3 или 7 полей). Возвращает количество."""
-        count = 0
+        """Добавляет список записей (3 или 7 полей) одним коммитом. Возвращает количество."""
+        prepared = []
+        now = time.time()
         for row in rows:
             login, password, secret, email, email_password, backup_codes, region = self._normalize_row(row)
             if not login or not password:
                 continue
-            self.add(lot_key, login, password, secret, note, email, email_password, backup_codes, region)
-            count += 1
-        return count
+            prepared.append(self._account_insert_params(
+                lot_key, login, password, secret, note, email,
+                email_password, backup_codes, region, now=now))
+        if not prepared:
+            return 0
+        with self._lock:
+            try:
+                self._conn.executemany(self._ACCOUNT_INSERT_SQL, prepared)
+                self._conn.commit()
+            except Exception:
+                self._conn.rollback()
+                raise
+        return len(prepared)
 
     def add_many_unique(self, lot_key: str, rows, note: str = "") -> tuple[int, int]:
-        """Добавляет записи, пропуская дубли по логину внутри лота. Возвращает (добавлено, пропущено)."""
+        """Добавляет записи, пропуская дубли по логину внутри лота, одним коммитом."""
         added = 0
         skipped = 0
+        now = time.time()
         with self._lock:
             existing = {
                 row["login"].strip().lower()
                 for row in self._conn.execute(
                     "SELECT login FROM accounts WHERE lower(lot_key) = lower(?)", (lot_key.strip(),))
             }
+            prepared = []
             for row in rows:
                 login, password, secret, email, email_password, backup_codes, region = self._normalize_row(row)
                 if not login or not password:
@@ -285,9 +320,18 @@ class AccountStorage:
                 if key in existing:
                     skipped += 1
                     continue
-                self.add(lot_key, login, password, secret, note, email, email_password, backup_codes, region)
+                prepared.append(self._account_insert_params(
+                    lot_key, login, password, secret, note, email,
+                    email_password, backup_codes, region, now=now))
                 existing.add(key)
-                added += 1
+            if prepared:
+                try:
+                    self._conn.executemany(self._ACCOUNT_INSERT_SQL, prepared)
+                    self._conn.commit()
+                except Exception:
+                    self._conn.rollback()
+                    raise
+                added = len(prepared)
         return added, skipped
 
     def login_exists(self, lot_key: str, login: str) -> bool:
@@ -339,6 +383,34 @@ class AccountStorage:
             items = [i for i in items if q in i["login"].lower() or q in i["lot_key"].lower()
                      or q in i["note"].lower() or q in i["status"].lower()
                      or q in (i.get("email") or "").lower()]
+        return items
+
+    def list_accounts_summary(self, query: str = "", status: str = "",
+                              lot_key: str = "") -> list[dict]:
+        """Облегчённый список аккаунтов для таблицы без расшифровки паролей и секретов."""
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT id, lot_key, login, email, steam_guard, note, status, region,"
+                " last_check_at, last_check_ok, last_check_message"
+                " FROM accounts ORDER BY id").fetchall()
+        q = str(query or "").strip().lower()
+        status_filter = str(status or "").strip().lower()
+        lot_filter = str(lot_key or "").strip().lower()
+        items = []
+        for row in rows:
+            item = dict(row)
+            row_status = str(item.get("status") or "").strip().lower()
+            row_lot = str(item.get("lot_key") or "").strip().lower()
+            if status_filter and status_filter != "все статусы" and row_status != status_filter:
+                continue
+            if lot_filter and lot_filter != "все лоты" and row_lot != lot_filter:
+                continue
+            if q and not any(q in str(item.get(field) or "").lower()
+                             for field in ("login", "lot_key", "note", "status", "email")):
+                continue
+            item["steam_guard_present"] = bool(str(item.get("steam_guard") or "").strip())
+            item.pop("steam_guard", None)
+            items.append(item)
         return items
 
     def delete(self, account_id: int):
@@ -677,6 +749,12 @@ class AccountStorage:
     def active_rentals(self) -> list[dict]:
         return self.list_rentals(active_only=True)
 
+    def count_active_rentals(self) -> int:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT COUNT(*) AS c FROM rentals WHERE status = ?", (RENTAL_ACTIVE,)).fetchone()
+        return int(row["c"]) if row else 0
+
     def active_rental_for_buyer_lot(self, buyer: str, lot_key: str) -> dict | None:
         if not buyer:
             return None
@@ -813,6 +891,15 @@ class AccountStorage:
             )
             self._conn.commit()
 
+    def checkpoint(self):
+        """Сбрасывает WAL в основной файл базы (нужно перед резервным копированием)."""
+        try:
+            with self._lock:
+                self._conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        except sqlite3.Error:
+            pass
+
     def close(self):
+        self.checkpoint()
         with self._lock:
             self._conn.close()

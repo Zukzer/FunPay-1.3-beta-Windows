@@ -5,7 +5,7 @@ import os
 import zipfile
 
 BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-VERSION_SLUG = "1.3-beta"
+VERSION_SLUG = "1.4-beta"
 RELEASE_DIR = os.path.join(BASE_DIR, "release")
 WIN_ZIP_NAME = f"FunPay-{VERSION_SLUG}-win64.zip"
 SOURCE_ZIP_NAME = f"FunPay-{VERSION_SLUG}-source.zip"
@@ -44,7 +44,9 @@ def build_source_zip(target: str) -> None:
         "start.bat",
         "build_exe.bat",
         "assets/funpay.ico",
+        ".github/workflows/tests.yml",
         "tools/make_icon.py",
+        "tools/make_version_info.py",
         "tools/package_release.py",
     ]
     with zipfile.ZipFile(target, "w", zipfile.ZIP_DEFLATED, compresslevel=9) as zf:

@@ -278,6 +278,7 @@ class FunPayEngine:
         self._last_telegram_poll = 0.0
         self._checks_lock = threading.Lock()
         self._checks_in_progress: set[int] = set()
+        self._check_semaphore = threading.Semaphore(2)
         self._last_account_check_scan = 0.0
         self._account_check_started_at = 0.0
         self._acc = None
@@ -1310,7 +1311,7 @@ class FunPayEngine:
         else:
             self._last_account_check_scan = now
         started = 0
-        for account in self.storage.all():
+        for account in self.storage.list_accounts_summary():
             if account.get("status") != STATUS_FREE:
                 continue
             account_id = account["id"]
@@ -1342,7 +1343,8 @@ class FunPayEngine:
 
         if not self._check_async:
             try:
-                result = self.verify_account(account_id, change_password=change_password, reason=reason)
+                with self._check_semaphore:
+                    result = self.verify_account(account_id, change_password=change_password, reason=reason)
             except Exception as exc:  # noqa: BLE001
                 self.log.error(f"Проверка аккаунта №{account_id}: {exc}")
                 result = {"ok": False, "message": f"Ошибка проверки: {exc}", "retryable": True}
@@ -1352,7 +1354,8 @@ class FunPayEngine:
 
         def worker():
             try:
-                result = self.verify_account(account_id, change_password=change_password, reason=reason)
+                with self._check_semaphore:
+                    result = self.verify_account(account_id, change_password=change_password, reason=reason)
             except Exception as exc:  # noqa: BLE001
                 self.log.error(f"Проверка аккаунта №{account_id}: {exc}")
                 result = {"ok": False, "message": f"Ошибка проверки: {exc}", "retryable": True}

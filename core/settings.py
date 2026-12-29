@@ -47,6 +47,7 @@ DEFAULT_SETTINGS = {
     "lolka_enabled": False,
     "lolka_webhook_url": "",        # URL входящего вебхука Lolka (хранится зашифрованным)
     "github_repo": "Zukzer/FunPay-1.2-beta-Windows",  # репозиторий для проверки обновлений
+    "check_updates_on_startup": False,
     "daily_summary_enabled": False,
     "daily_summary_hour": 10,
     "last_summary_date": "",
