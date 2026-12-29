@@ -1,6 +1,6 @@
 @echo off
 cd /d "%~dp0"
-title FunPay 1.4 beta - install
+title FunPay 1.3 beta - install
 
 where python >nul 2>nul
 if errorlevel 1 (
@@ -11,7 +11,7 @@ if errorlevel 1 (
     exit /b 1
 )
 
-echo Installing libraries for FunPay 1.4 beta (FunPayAPI, openpyxl, pystray, Pillow)...
+echo Installing libraries for FunPay 1.3 beta (FunPayAPI, openpyxl, pystray, Pillow)...
 python -m pip install --upgrade pip
 python -m pip install -r requirements.txt
 if errorlevel 1 (

@@ -213,24 +213,6 @@ def export_csv(items) -> str:
     return out.getvalue()
 
 
-def export_csv_safe(items) -> str:
-    """Экспорт списка аккаунтов без паролей и секретов — для отчётов и сверки."""
-    out = io.StringIO()
-    writer = csv.writer(out, lineterminator="\n")
-    writer.writerow(["lot_key", "login", "email", "steam_guard", "region", "note", "status"])
-    for item in items:
-        if "steam_guard_present" in item:
-            has_guard = bool(item.get("steam_guard_present"))
-        else:
-            has_guard = bool(str(item.get("steam_guard") or "").strip())
-        writer.writerow([
-            item.get("lot_key", ""), item.get("login", ""), item.get("email", ""),
-            "да" if has_guard else "нет", item.get("region", ""),
-            item.get("note", ""), item.get("status", ""),
-        ])
-    return out.getvalue()
-
-
 def parse_mafile(path: str) -> dict:
     """Разбирает .maFile Steam Desktop Authenticator.
 

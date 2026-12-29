@@ -1,9 +1,7 @@
 # -*- coding: utf-8 -*-
 """Уведомления: Telegram (сообщения и команды) и Lolka (входящий вебхук)."""
 import json
-import queue
 import threading
-import time
 import urllib.parse
 import urllib.request
 
@@ -26,12 +24,6 @@ class TelegramNotifier:
         self.api_base = api_base.rstrip("/")
         self._offset = 0
         self._poll_lock = threading.Lock()
-        self._send_queue = queue.Queue()
-        self._worker_lock = threading.Lock()
-        self._worker_started = False
-        self._rate_lock = threading.Lock()
-        self._last_send_ts = 0.0
-        self._rate_interval = 0.5
 
     def enabled(self) -> bool:
         return bool(
@@ -52,31 +44,9 @@ class TelegramNotifier:
                 return False
         if sync:
             return self._send_sync(str(text))
-        self._ensure_worker()
-        self._send_queue.put(str(text))
+        threading.Thread(target=self._send_sync, args=(str(text),),
+                         name="TelegramSend", daemon=True).start()
         return True
-
-    def _ensure_worker(self):
-        with self._worker_lock:
-            if self._worker_started:
-                return
-            self._worker_started = True
-            threading.Thread(target=self._send_worker, name="TelegramQueue", daemon=True).start()
-
-    def _send_worker(self):
-        while True:
-            text = self._send_queue.get()
-            for attempt in range(4):
-                if attempt:
-                    time.sleep(min(20, 2 ** attempt))
-                with self._rate_lock:
-                    wait = self._rate_interval - (time.time() - self._last_send_ts)
-                    if wait > 0:
-                        time.sleep(wait)
-                    self._last_send_ts = time.time()
-                if self._send_sync(text):
-                    break
-                self.log.warn(f"Telegram: повтор отправки {attempt + 1}/4")
 
     def _request(self, method: str, payload: dict) -> dict:
         token = (self.settings.get("telegram_token") or "").strip()
@@ -205,12 +175,6 @@ class LolkaNotifier:
         self.transport = transport
         self.opener = opener
         self.timeout = timeout
-        self._send_queue = queue.Queue()
-        self._worker_lock = threading.Lock()
-        self._worker_started = False
-        self._rate_lock = threading.Lock()
-        self._last_send_ts = 0.0
-        self._rate_interval = 0.5
 
     def enabled(self) -> bool:
         url = str(self.settings.get("lolka_webhook_url") or "").strip()
@@ -230,35 +194,9 @@ class LolkaNotifier:
                 return False
         if sync:
             return self._send_sync(url, str(text))
-        self._ensure_worker()
-        self._send_queue.put(str(text))
+        threading.Thread(target=self._send_sync, args=(url, str(text)),
+                         name="LolkaSend", daemon=True).start()
         return True
-
-    def _ensure_worker(self):
-        with self._worker_lock:
-            if self._worker_started:
-                return
-            self._worker_started = True
-            threading.Thread(target=self._send_worker, name="LolkaQueue", daemon=True).start()
-
-    def _send_worker(self):
-        while True:
-            text = self._send_queue.get()
-            for attempt in range(4):
-                if attempt:
-                    time.sleep(min(20, 2 ** attempt))
-                if not self.enabled():
-                    self.log.warn("Lolka: отправка из очереди отменена — канал отключён")
-                    break
-                url = str(self.settings.get("lolka_webhook_url") or "").strip()
-                with self._rate_lock:
-                    wait = self._rate_interval - (time.time() - self._last_send_ts)
-                    if wait > 0:
-                        time.sleep(wait)
-                    self._last_send_ts = time.time()
-                if self._send_sync(url, text):
-                    break
-                self.log.warn(f"Lolka: повтор отправки {attempt + 1}/4")
 
     def _send_sync(self, url: str, text: str) -> bool:
         ok, error = send_lolka_webhook(url, text, opener=self.opener, timeout=self.timeout)

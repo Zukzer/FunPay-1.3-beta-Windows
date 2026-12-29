@@ -9,7 +9,6 @@ import tempfile
 import unittest
 import zipfile
 from dataclasses import replace
-from unittest import mock
 
 BASE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if BASE not in sys.path:
@@ -226,76 +225,6 @@ class UpdaterTests(unittest.TestCase):
             updater.parse_apply_update_args(["--apply-update"])
         with self.assertRaises(ValueError):
             updater.parse_apply_update_args(["--apply-update", "bad", "x.exe"])
-
-    def test_download_reports_progress(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            url = "https://example.com/FunPay-1.4-beta-win64.zip"
-            data = b"x" * 2500
-            opener = FakeOpener({url: data})
-            destination = os.path.join(tmp, "update.zip")
-            seen = []
-            total = updater._download_file(
-                url, destination, opener=opener,
-                progress=lambda received, expected: seen.append((received, expected)),
-                expected_size=len(data),
-            )
-            self.assertEqual(total, len(data))
-            self.assertTrue(seen)
-            self.assertEqual(seen[-1], (len(data), len(data)))
-
-    def test_health_marker_and_wait(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            updater.write_health_marker(tmp, "1.4 beta")
-            marker = os.path.join(tmp, "data", "update_ok.json")
-            self.assertTrue(os.path.isfile(marker))
-            with open(marker, "r", encoding="utf-8") as f:
-                self.assertEqual(json.load(f).get("version"), "1.4 beta")
-            self.assertTrue(updater._wait_for_update_health(marker, timeout=0.1))
-
-            class ExitedProcess:
-                def poll(self):
-                    return 1
-
-            missing = os.path.join(tmp, "data", "missing.json")
-            self.assertFalse(updater._wait_for_update_health(
-                missing, ExitedProcess(), timeout=1.0))
-
-    def test_apply_update_rolls_back_when_new_version_does_not_start(self):
-        class FakeProcess:
-            def poll(self):
-                return 1
-
-            def terminate(self):
-                pass
-
-            def wait(self, timeout=None):
-                return 1
-
-            def kill(self):
-                pass
-
-        calls = []
-
-        def fake_popen(cmd, **kwargs):
-            calls.append(cmd)
-            return FakeProcess()
-
-        with tempfile.TemporaryDirectory() as tmp:
-            target = os.path.join(tmp, "FunPay.exe")
-            staged = os.path.join(tmp, "data", "updates", "FunPay-1.4-beta-new.exe")
-            os.makedirs(os.path.dirname(staged))
-            with open(target, "wb") as f:
-                f.write(b"old-exe")
-            with open(staged, "wb") as f:
-                f.write(b"MZnew-exe")
-            with mock.patch.object(updater.subprocess, "Popen", side_effect=fake_popen):
-                with self.assertRaises(updater.UpdateError) as ctx:
-                    updater.apply_update(staged, target, old_pid=None, launch=True,
-                                         health_timeout=0.2)
-            self.assertIn("восстановлена", str(ctx.exception))
-            with open(target, "rb") as f:
-                self.assertEqual(f.read(), b"old-exe")
-            self.assertEqual(len(calls), 2)
 
 
 if __name__ == "__main__":

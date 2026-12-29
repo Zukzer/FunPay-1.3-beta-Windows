@@ -1,6 +1,6 @@
 @echo off
 cd /d "%~dp0"
-title FunPay 1.4 beta - build exe
+title FunPay 1.3 beta - build exe
 
 where python >nul 2>nul
 if errorlevel 1 (
@@ -30,16 +30,8 @@ if not exist "assets\funpay.ico" (
     )
 )
 
-python tools\make_version_info.py
-if errorlevel 1 (
-    echo Failed to create exe version info.
-    pause
-    exit /b 1
-)
-
 python -m PyInstaller --noconfirm --clean --onefile --windowed --name FunPay ^
     --icon=assets\funpay.ico ^
-    --version-file=build\funpay_version_info.txt ^
     --hidden-import=pystray._win32 ^
     --collect-submodules FunPayAPI ^
     app.py
