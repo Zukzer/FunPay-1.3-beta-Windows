@@ -15,6 +15,7 @@ DEFAULT_SETTINGS = {
     "golden_key": "",              # золотой ключ FunPay (хранится только локально)
     "funpay_account": "",          # имя аккаунта, к которому привязан бот (не секрет)
     "theme": "light",              # тема оформления: light / dark / кастомные
+    "vault_setup_offered": False,  # предложение настроить мастер-пароль уже показано
     "poll_delay": 4,               # задержка опроса, секунд
     "raise_interval_minutes": 60,  # интервал автоподнятия лотов, минут
     "raise_jitter_seconds": 120,   # случайный разброс интервала поднятия, секунд
@@ -102,32 +103,41 @@ class Settings:
 
     def __init__(self, path: str):
         self.path = path
-        self._lock = threading.Lock()
+        self._lock = threading.RLock()
         self.data = dict(DEFAULT_SETTINGS)
+        self._undecrypted = {}
+        self.decrypt_failures = []
         self.load()
 
     def load(self):
-        try:
-            if os.path.isfile(self.path):
-                with open(self.path, "r", encoding="utf-8") as f:
-                    loaded = json.load(f)
-                if isinstance(loaded, dict):
-                    merged = dict(DEFAULT_SETTINGS)
-                    for key in DEFAULT_SETTINGS:
-                        if key in loaded:
-                            value = loaded[key]
-                            if key in SENSITIVE_KEYS and isinstance(value, str):
-                                try:
-                                    value = secrets_mod.unprotect(value)
-                                except Exception:  # noqa: BLE001
-                                    value = ""
-                            merged[key] = value
-                    self.data = merged
-                    return
-        except Exception:  # noqa: BLE001
-            pass
-        # Повреждённый файл настроек не должен ронять приложение
-        self.data = dict(DEFAULT_SETTINGS)
+        with self._lock:
+            self._undecrypted = {}
+            self.decrypt_failures = []
+            try:
+                if os.path.isfile(self.path):
+                    with open(self.path, "r", encoding="utf-8") as f:
+                        loaded = json.load(f)
+                    if isinstance(loaded, dict):
+                        merged = dict(DEFAULT_SETTINGS)
+                        for key in DEFAULT_SETTINGS:
+                            if key in loaded:
+                                value = loaded[key]
+                                if key in SENSITIVE_KEYS and isinstance(value, str) and value:
+                                    try:
+                                        value = secrets_mod.unprotect(value)
+                                    except Exception:  # noqa: BLE001
+                                        # Оставляем исходный шифротекст, чтобы не потерять его
+                                        # при следующем сохранении, если расшифровать не удалось.
+                                        self._undecrypted[key] = value
+                                        self.decrypt_failures.append(key)
+                                        value = ""
+                                merged[key] = value
+                        self.data = merged
+                        return
+            except Exception:  # noqa: BLE001
+                pass
+            # Повреждённый файл настроек не должен ронять приложение
+            self.data = dict(DEFAULT_SETTINGS)
 
     def save(self):
         with self._lock:
@@ -135,23 +145,35 @@ class Settings:
             payload = dict(self.data)
             for key in SENSITIVE_KEYS:
                 value = payload.get(key)
+                if key in self._undecrypted and not (isinstance(value, str) and value):
+                    # Поле не удалось расшифровать при загрузке — сохраняем прежний
+                    # шифротекст, пока пользователь не введёт новое значение.
+                    payload[key] = self._undecrypted[key]
+                    continue
                 if isinstance(value, str) and value:
-                    try:
-                        payload[key] = secrets_mod.protect(value)
-                    except Exception:  # noqa: BLE001
-                        payload[key] = value  # не теряем ключ, даже если DPAPI недоступен
+                    # Fail closed: если шифрование недоступно, не сохраняем секрет открытым.
+                    payload[key] = secrets_mod.protect(value)
             tmp = self.path + ".tmp"
             with open(tmp, "w", encoding="utf-8") as f:
                 json.dump(payload, f, ensure_ascii=False, indent=2)
             os.replace(tmp, self.path)
+            for key in list(self._undecrypted):
+                if isinstance(self.data.get(key), str) and self.data.get(key):
+                    self._undecrypted.pop(key, None)
+            if self.decrypt_failures:
+                self.decrypt_failures = [
+                    key for key in self.decrypt_failures if key in self._undecrypted]
 
     def get(self, key: str):
-        return self.data.get(key, DEFAULT_SETTINGS.get(key))
+        with self._lock:
+            return self.data.get(key, DEFAULT_SETTINGS.get(key))
 
     def set(self, key: str, value):
-        self.data[key] = value
-        self.save()
+        with self._lock:
+            self.data[key] = value
+            self.save()
 
     def update(self, values: dict):
-        self.data.update(values)
-        self.save()
+        with self._lock:
+            self.data.update(values)
+            self.save()

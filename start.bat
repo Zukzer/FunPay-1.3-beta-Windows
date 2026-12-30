@@ -1,6 +1,6 @@
 @echo off
 cd /d "%~dp0"
-title FunPay 1.4.2 beta
+title FunPay 1.5 beta
 
 where python >nul 2>nul
 if errorlevel 1 (

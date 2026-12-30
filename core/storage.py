@@ -78,12 +78,14 @@ class AccountStorage:
         self.db_path = db_path
         os.makedirs(os.path.dirname(db_path), exist_ok=True)
         self._lock = threading.RLock()
+        self.last_migration_errors = []
         self._conn = sqlite3.connect(db_path, check_same_thread=False)
         self._conn.row_factory = sqlite3.Row
         try:
             self._conn.execute("PRAGMA journal_mode=WAL")
             self._conn.execute("PRAGMA synchronous=NORMAL")
             self._conn.execute("PRAGMA busy_timeout=5000")
+            self._conn.execute("PRAGMA secure_delete=ON")
         except sqlite3.Error:
             pass
         self._create_table()
@@ -208,11 +210,58 @@ class AccountStorage:
         for field in _SENSITIVE_ACCOUNT_FIELDS:
             value = result.get(field)
             if isinstance(value, str) and value:
-                try:
-                    result[field] = secrets_mod.protect(value)
-                except Exception:  # noqa: BLE001
-                    result[field] = value
+                # Fail closed: без доступного шифрования секрет не записывается открытым.
+                result[field] = secrets_mod.protect(value)
         return result
+
+    def reencrypt_secrets(self) -> int:
+        """Перешифровывает старые DPAPI-секреты активным vault (AES-256-GCM)."""
+        fields = [f for f in _SENSITIVE_ACCOUNT_FIELDS]
+        self.last_migration_errors = []
+        if not fields:
+            return 0
+        with self._lock:
+            try:
+                columns = ", ".join(["id", *fields])
+                rows = self._conn.execute(f"SELECT {columns} FROM accounts").fetchall()
+                changed = 0
+                for row in rows:
+                    updates = {}
+                    for field in fields:
+                        if field not in row.keys():
+                            continue
+                        value = row[field]
+                        if not isinstance(value, str) or not value:
+                            continue
+                        if value.startswith(secrets_mod.PREFIX_VAULT):
+                            continue
+                        try:
+                            plain = (secrets_mod.unprotect(value)
+                                     if secrets_mod.is_protected(value) else value)
+                            encrypted = secrets_mod.protect(plain)
+                        except Exception as exc:  # noqa: BLE001
+                            self.last_migration_errors.append(
+                                f"id={row['id']}, поле {field}: {exc}")
+                            continue
+                        if encrypted != value:
+                            updates[field] = encrypted
+                    if updates:
+                        assignments = ", ".join(f"{key} = ?" for key in updates)
+                        self._conn.execute(
+                            f"UPDATE accounts SET {assignments} WHERE id = ?",
+                            [*updates.values(), row["id"]],
+                        )
+                        changed += 1
+                if changed:
+                    self._conn.commit()
+            except Exception:
+                self._conn.rollback()
+                raise
+            try:
+                self._conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+            except sqlite3.Error:
+                pass
+            return changed
 
     @staticmethod
     def _decrypt_row(row) -> dict:

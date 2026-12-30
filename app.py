@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""FunPay 1.4.2 beta — приложение для автоматизации продаж на FunPay.
+"""FunPay 1.5 beta — приложение для автоматизации продаж на FunPay.
 
 Запуск: FunPay.exe (собранная версия), python app.py или start.bat. Интерфейс на
 русском, данные хранятся локально в папке data рядом с приложением. Золотой
@@ -44,6 +44,8 @@ from core import autostart as autostart_mod
 from core import updater as updater_mod
 from core import theme
 from core import withdrawal as withdrawal_mod
+from core import vault as vault_mod
+from core import secrets as secrets_mod
 
 DATA_DIR = os.path.join(BASE_DIR, "data")
 CONFIG_PATH = os.path.join(DATA_DIR, "config.json")
@@ -87,6 +89,10 @@ class FunPayBotApp(tk.Tk):
     def __init__(self):
         super().__init__()
         os.makedirs(DATA_DIR, exist_ok=True)
+        self.vault = None
+        self._vault_unlock_mode = ""
+        self._vault_startup_warning = ""
+        self._init_vault()
         self.settings = Settings(CONFIG_PATH)
         theme.apply(self, self.settings.get("theme") or "light")
         self.title(f"{APP_TITLE} — автоматизация продаж")
@@ -95,6 +101,26 @@ class FunPayBotApp(tk.Tk):
         self.storage = AccountStorage(DB_PATH)
         archive_previous_log(LOG_PATH)
         self.log = EventLog(LOG_PATH)
+        if self.vault is not None:
+            if self._vault_unlock_mode == "hosting":
+                self.log.info("Vault разблокирован ключом хостинга (AES-256-GCM)")
+            elif self._vault_unlock_mode == "auto":
+                self.log.info("Vault разблокирован автоматически для текущего ПК и загрузки")
+            else:
+                self.log.info("Vault разблокирован мастер-паролем (AES-256-GCM)")
+        if getattr(self, "_vault_startup_warning", ""):
+            self.log.warn(self._vault_startup_warning)
+            append_error_log(self._vault_startup_warning)
+        decrypt_failures = list(getattr(self.settings, "decrypt_failures", []) or [])
+        if decrypt_failures:
+            warning = (
+                "Настройки: не удалось расшифровать секретные поля ("
+                + ", ".join(decrypt_failures)
+                + "). Исходные шифрованные значения сохранены до ввода новых.")
+            self.log.warn(warning)
+            append_error_log(warning)
+        if self.vault is not None and self.vault.is_unlocked:
+            self._migrate_secrets_on_startup()
         self.engine = FunPayEngine(self.settings, self.storage, self.log)
         self._ui_queue = queue.Queue()
         self._test_results = queue.Queue()
@@ -109,6 +135,7 @@ class FunPayBotApp(tk.Tk):
         self._handling_unmap = False
         self._poll_count = 0
         self._poll_after = None
+        self._vault_prompt_after = None
         self._make_backups()
 
         self._build_top()
@@ -124,32 +151,172 @@ class FunPayBotApp(tk.Tk):
         self.protocol("WM_DELETE_WINDOW", self._on_window_close)
         self.bind("<Unmap>", self._on_window_unmap, add="+")
         self._poll_after = self.after(300, self._poll_log)
+        if (getattr(sys, "frozen", False) and self.vault is None
+                and not bool(self.settings.get("vault_setup_offered"))):
+            self._vault_prompt_after = self.after(1200, self._offer_vault_setup)
         if getattr(sys, "frozen", False) and bool(self.settings.get("check_updates_on_startup")):
             self.after(2000, lambda: self.on_check_updates(silent=True))
 
+    # ---------- Vault / защита секретов ----------
+    @staticmethod
+    def _vault_file_path() -> str:
+        return os.path.join(DATA_DIR, "vault.json")
+
+    def _prompt_vault_password(self, vault) -> bool:
+        attempts = 0
+        while attempts < 5:
+            password = simpledialog.askstring(
+                "FunPay — разблокировка",
+                "Введите мастер-пароль для расшифровки данных:",
+                show="*", parent=self)
+            if password is None:
+                return False
+            try:
+                vault.unlock_with_password(password)
+                return True
+            except Exception as exc:  # noqa: BLE001
+                attempts += 1
+                if attempts >= 5:
+                    messagebox.showerror(
+                        "Защита данных",
+                        f"Не удалось разблокировать хранилище: {exc}", parent=self)
+                    return False
+                time.sleep(min(attempts, 2))
+                messagebox.showerror("Защита данных", str(exc), parent=self)
+        return False
+
+    def _init_vault(self):
+        path = self._vault_file_path()
+        secrets_mod.set_vault(None)
+        if not os.path.isfile(path):
+            return
+        try:
+            vault = vault_mod.Vault(path)
+        except Exception as exc:  # noqa: BLE001
+            append_error_log(f"Vault: ошибка загрузки: {exc}")
+            messagebox.showerror("Защита данных", f"Не удалось открыть vault:\n{exc}")
+            try:
+                self.destroy()
+            except Exception:  # noqa: BLE001
+                pass
+            raise SystemExit(1) from exc
+
+        try:
+            hosting_key = vault_mod.load_hosting_key_from_env()
+        except Exception as exc:  # noqa: BLE001
+            append_error_log(f"Vault: ключ хостинга из окружения не загружен: {exc}")
+            self._remember_vault_startup_warning(
+                f"Ключ хостинга из окружения не загружен: {exc}. "
+                "Продолжена разблокировка без ключа хостинга.")
+            hosting_key = None
+
+        if hosting_key is not None:
+            try:
+                vault.unlock_with_hosting_key(hosting_key)
+                self.vault = vault
+                self._vault_unlock_mode = "hosting"
+                secrets_mod.set_vault(vault)
+                return
+            except Exception as exc:  # noqa: BLE001
+                append_error_log(f"Vault: ключ хостинга не подошёл: {exc}")
+                self._remember_vault_startup_warning(
+                    f"Не удалось разблокировать vault ключом хостинга: {exc}. "
+                    "Продолжена разблокировка мастер-паролем.")
+
+        try:
+            if vault.try_auto_unlock():
+                self.vault = vault
+                self._vault_unlock_mode = "auto"
+                secrets_mod.set_vault(vault)
+                return
+        except Exception as exc:  # noqa: BLE001
+            append_error_log(f"Vault: авторасблокировка не выполнена: {exc}")
+
+        self.withdraw()
+        try:
+            unlocked = self._prompt_vault_password(vault)
+        finally:
+            pass
+        if not unlocked:
+            try:
+                self.destroy()
+            except Exception:  # noqa: BLE001
+                pass
+            raise SystemExit(0)
+        self.vault = vault
+        self._vault_unlock_mode = "password"
+        secrets_mod.set_vault(vault)
+        if getattr(vault, "last_warning", ""):
+            self._remember_vault_startup_warning(vault.last_warning)
+            append_error_log(f"Vault: {vault.last_warning}")
+        try:
+            self.deiconify()
+        except Exception:  # noqa: BLE001
+            pass
+
+    def _remember_vault_startup_warning(self, message: str):
+        existing = getattr(self, "_vault_startup_warning", "")
+        self._vault_startup_warning = f"{existing}; {message}" if existing else message
+
+    def _migrate_secrets_on_startup(self):
+        """Повторно переносит оставшиеся DPAPI-секреты в разблокированный vault."""
+        try:
+            migrated = self.storage.reencrypt_secrets()
+            errors = list(getattr(self.storage, "last_migration_errors", []) or [])
+            if migrated:
+                self.log.info(f"Секреты аккаунтов перешифрованы в vault: {migrated}")
+            if errors:
+                message = (
+                    "Не все секреты аккаунтов удалось перешифровать в vault: "
+                    + "; ".join(errors[:5]))
+                append_error_log(message)
+                self.log.warn(message)
+            self.settings.save()
+        except Exception as exc:  # noqa: BLE001
+            append_error_log(f"Миграция секретов в vault при запуске: {exc}")
+            self.log.warn(f"Миграция секретов в vault при запуске не выполнена: {exc}")
+
     # ---------- Резервные копии ----------
+    BACKUP_PREFIXES = ("accounts-", "config-", "vault-")
+
+    @classmethod
+    def _rotate_backups(cls, backup_dir: str, keep: int = 10):
+        """Оставляет не больше `keep` последних копий каждого типа."""
+        try:
+            names = os.listdir(backup_dir)
+        except OSError:
+            return
+        for prefix in cls.BACKUP_PREFIXES:
+            group = sorted(name for name in names if name.startswith(prefix))
+            if len(group) <= keep:
+                continue
+            for old in group[:-keep]:
+                try:
+                    os.remove(os.path.join(backup_dir, old))
+                except OSError:
+                    pass
+
     def _make_backups(self):
         try:
             backup_dir = os.path.join(DATA_DIR, "backups")
             os.makedirs(backup_dir, exist_ok=True)
             try:
                 self.storage.checkpoint()
-            except Exception:  # noqa: BLE001
-                pass
+            except Exception as exc:  # noqa: BLE001
+                self.log.warn(f"Резервные копии: не удалось сбросить WAL: {exc}")
             stamp = time.strftime("%Y%m%d-%H%M%S")
             for src, prefix, ext in ((CONFIG_PATH, "config", ".json"),
-                                     (DB_PATH, "accounts", ".db")):
+                                     (DB_PATH, "accounts", ".db"),
+                                     (self._vault_file_path(), "vault", ".json")):
                 if os.path.isfile(src):
                     shutil.copy2(src, os.path.join(backup_dir, f"{prefix}-{stamp}{ext}"))
-            files = sorted(os.listdir(backup_dir))
-            while len(files) > 10:
-                old = files.pop(0)
-                try:
-                    os.remove(os.path.join(backup_dir, old))
-                except OSError:
-                    pass
-        except Exception:  # noqa: BLE001
-            pass
+            self._rotate_backups(backup_dir, keep=10)
+        except Exception as exc:  # noqa: BLE001
+            append_error_log(f"Резервные копии: {exc}")
+            try:
+                self.log.warn(f"Резервные копии: {exc}")
+            except Exception:  # noqa: BLE001
+                pass
 
     # ---------- Привязанный аккаунт FunPay ----------
     def _funpay_account_label(self) -> str:
@@ -1590,6 +1757,7 @@ class FunPayBotApp(tk.Tk):
         self.s_rental_auto_change_password = tk.BooleanVar()
         self.s_imap_host = tk.StringVar()
         self.s_imap_port = tk.StringVar()
+        self.vault_status_var = tk.StringVar(value="")
 
         wrapper = ttk.Frame(self.tab_settings)
         wrapper.pack(fill=tk.BOTH, expand=True)
@@ -1611,6 +1779,7 @@ class FunPayBotApp(tk.Tk):
         tab_checks = ttk.Frame(sub, padding=10)
         tab_notify = ttk.Frame(sub, padding=10)
         tab_import = ttk.Frame(sub, padding=10)
+        tab_security = ttk.Frame(sub, padding=10)
         sub.add(tab_main, text="Основные")
         sub.add(tab_delivery, text="Выдача и склад")
         sub.add(tab_rental, text="Аренда")
@@ -1619,6 +1788,7 @@ class FunPayBotApp(tk.Tk):
         sub.add(tab_checks, text="Проверка аккаунтов")
         sub.add(tab_notify, text="Уведомления")
         sub.add(tab_import, text="Автозагрузка и трей")
+        sub.add(tab_security, text="Безопасность")
 
         # --- Основные ---
         def add_entry(parent, row, label, var, show="", width=14):
@@ -1952,12 +2122,250 @@ class FunPayBotApp(tk.Tk):
         ttk.Label(tab_import, text=f"{APP_TITLE}: спасибо, что пользуетесь приложением.",
                   foreground=theme.MUTED).grid(row=6, column=0, sticky="w", pady=(10, 0))
 
+        # --- Безопасность ---
+        ttk.Label(tab_security, textvariable=self.vault_status_var,
+                  wraplength=860, justify=tk.LEFT).pack(anchor="w", pady=(0, 10))
+        sec_buttons = ttk.Frame(tab_security)
+        sec_buttons.pack(anchor="w", pady=(0, 8))
+        self.btn_setup_master = ttk.Button(
+            sec_buttons, text="Задать мастер-пароль",
+            command=self.on_setup_master_password, style="Accent.TButton")
+        self.btn_setup_master.pack(side=tk.LEFT)
+        self.btn_hosting_key = ttk.Button(
+            sec_buttons, text="Ключ хостинга…",
+            command=self.on_setup_hosting_key)
+        self.btn_hosting_key.pack(side=tk.LEFT, padx=8)
+        ttk.Label(
+            tab_security, foreground=theme.MUTED, wraplength=860, justify=tk.LEFT,
+            text=(
+                "Мастер-пароль шифрует пароли, Steam Guard, identity_secret, коды восстановления, "
+                "золотой ключ и токены через AES-256-GCM. На своём ПК после ввода пароля ключ "
+                "привязывается к компьютеру и текущей загрузке Windows: при повторном открытии "
+                "в той же загрузке пароль не спрашивается, а после перезагрузки, смены ПК или "
+                "переустановки Windows — спрашивается снова и перепривязывается после верного пароля.\n\n"
+                "Для круглосуточной работы на хостинге нажмите «Ключ хостинга…» и сохраните файл "
+                "ключа вне папки data. На сервере задайте переменную окружения "
+                "FUNPAY_VAULT_KEY_FILE=путь_к_файлу (или FUNPAY_VAULT_KEY=base64/hex) — тогда vault "
+                "разблокируется автоматически без ввода мастер-пароля.\n\n"
+                "Важно: мастер-пароль не хранится в программе и не восстанавливается. "
+                "Сохраните его в надёжном месте. Резервные копии data/backups содержат только "
+                "зашифрованные ключи."
+            ),
+        ).pack(anchor="w")
+
         save_row = ttk.Frame(wrapper, padding=(0, 8, 0, 0))
         save_row.pack(fill=tk.X)
         ttk.Button(save_row, text="Сохранить настройки", command=self.on_save_settings,
                    style="Accent.TButton").pack(side=tk.LEFT)
         ttk.Label(save_row, text="Настройки сохраняются в data/config.json и никуда не отправляются.",
                   foreground=theme.MUTED).pack(side=tk.LEFT, padx=10)
+
+    def _offer_vault_setup(self):
+        self._vault_prompt_after = None
+        if getattr(self, "vault", None) is not None:
+            return
+        if bool(self.settings.get("vault_setup_offered")):
+            return
+        answer = messagebox.askyesno(
+            "Защита данных",
+            "Защитить пароли, Steam Guard и токены мастер-паролем?\n\n"
+            "Мастер-пароль будет спрашиваться при первом запуске, после перезагрузки ПК, "
+            "смены компьютера или Windows. Его нельзя восстановить — сохраните его.\n\n"
+            "Нажмите «Нет», чтобы пока оставить защиту Windows DPAPI.")
+        if answer:
+            self.notebook.select(self.tab_settings)
+            self.on_setup_master_password()
+        if not answer or getattr(self, "vault", None) is not None:
+            try:
+                self.settings.set("vault_setup_offered", True)
+            except Exception:  # noqa: BLE001
+                pass
+
+    def _refresh_vault_status(self):
+        if not hasattr(self, "vault_status_var"):
+            return
+        vault = getattr(self, "vault", None)
+        if vault is None or not vault.exists:
+            self.vault_status_var.set(
+                "Мастер-пароль: не настроен. Сейчас секреты защищаются Windows DPAPI "
+                "(привязка к учётной записи Windows). Настройте мастер-пароль для AES-256-GCM.")
+        else:
+            try:
+                status = vault.status()
+            except Exception:  # noqa: BLE001
+                status = {}
+            parts = ["Мастер-пароль: активен (AES-256-GCM)"]
+            parts.append("Привязка к ПК: да" if status.get("device_binding") else "Привязка к ПК: нет")
+            parts.append("Ключ хостинга: добавлен" if status.get("hosting_key") else "Ключ хостинга: не добавлен")
+            parts.append("Состояние: разблокирован" if status.get("unlocked") else "Состояние: заблокирован")
+            self.vault_status_var.set("; ".join(parts))
+        if hasattr(self, "btn_setup_master"):
+            has_vault = vault is not None and vault.exists
+            self.btn_setup_master.configure(
+                text="Сменить мастер-пароль" if has_vault else "Задать мастер-пароль")
+            self.btn_hosting_key.configure(
+                state=tk.NORMAL if has_vault and vault.is_unlocked else tk.DISABLED)
+
+    def _prompt_new_master_password(self, title="Мастер-пароль"):
+        while True:
+            pwd = simpledialog.askstring(
+                title, "Новый мастер-пароль (минимальная длина — 8 символов):",
+                show="*", parent=self)
+            if pwd is None:
+                return None
+            if len(pwd) < 8:
+                messagebox.showwarning(
+                    "Защита данных", "Мастер-пароль должен быть не короче 8 символов.", parent=self)
+                continue
+            confirm = simpledialog.askstring(
+                title, "Повторите мастер-пароль:", show="*", parent=self)
+            if confirm is None:
+                return None
+            if pwd != confirm:
+                messagebox.showwarning("Защита данных", "Пароли не совпадают. Повторите ввод.", parent=self)
+                continue
+            return pwd
+
+    @staticmethod
+    def _path_inside_data_dir(path: str) -> bool:
+        try:
+            data_abs = os.path.normcase(os.path.abspath(DATA_DIR))
+            path_abs = os.path.normcase(os.path.abspath(path))
+            return os.path.commonpath([data_abs, path_abs]) == data_abs
+        except (ValueError, OSError):
+            return False
+
+    def on_setup_master_password(self):
+        vault = getattr(self, "vault", None)
+        if vault is not None and vault.exists:
+            if not vault.is_unlocked:
+                messagebox.showwarning(
+                    "Защита данных", "Сначала разблокируйте хранилище мастер-паролем.", parent=self)
+                return
+            new_password = self._prompt_new_master_password("Смена мастер-пароля")
+            if new_password is None:
+                return
+            try:
+                vault.change_password(new_password)
+            except Exception as exc:  # noqa: BLE001
+                self.log.error(f"Смена мастер-пароля: {exc}")
+                messagebox.showerror("Защита данных", f"Не удалось сменить мастер-пароль:\n{exc}")
+                return
+            self.log.info("Мастер-пароль изменён")
+            self._refresh_vault_status()
+            messagebox.showinfo("Защита данных", "Мастер-пароль изменён.")
+            return
+
+        new_password = self._prompt_new_master_password("Задать мастер-пароль")
+        if new_password is None:
+            return
+        path = self._vault_file_path()
+        try:
+            vault = vault_mod.Vault.create(path, new_password)
+        except Exception as exc:  # noqa: BLE001
+            self.log.error(f"Создание vault: {exc}")
+            messagebox.showerror("Защита данных", f"Не удалось создать vault:\n{exc}")
+            return
+        self.vault = vault
+        secrets_mod.set_vault(vault)
+        migrated = 0
+        migration_errors = []
+        try:
+            migrated = self.storage.reencrypt_secrets()
+            migration_errors = list(getattr(self.storage, "last_migration_errors", []) or [])
+            self.settings.save()
+            vault.save()
+        except Exception as exc:  # noqa: BLE001
+            self.log.error(f"Миграция секретов в vault: {exc}")
+            append_error_log(f"Миграция секретов в vault: {exc}")
+            self._refresh_vault_status()
+            messagebox.showerror(
+                "Защита данных",
+                f"Vault создан, но не все данные удалось перешифровать:\n{exc}\n"
+                "Проверьте журнал и резервные копии в data/backups.")
+            return
+        if migration_errors:
+            message = (
+                "Не все секреты аккаунтов удалось перешифровать в vault: "
+                + "; ".join(migration_errors[:5]))
+            append_error_log(message)
+            self.log.warn(message)
+        self._refresh_vault_status()
+        self._refresh_funpay_account_label()
+        self.log.info(f"Мастер-пароль задан; аккаунтов перешифровано: {migrated}")
+        messagebox.showinfo(
+            "Защита данных",
+            "Мастер-пароль задан. Секреты перешифрованы в AES-256-GCM.\n"
+            "Мастер-пароль не восстанавливается — сохраните его в надёжном месте.\n"
+            f"Перешифровано аккаунтов: {migrated}."
+            + (f"\nНе перешифровано полей: {len(migration_errors)} (подробности в журнале)."
+               if migration_errors else ""))
+
+    def on_setup_hosting_key(self):
+        vault = getattr(self, "vault", None)
+        if vault is None or not vault.exists:
+            messagebox.showinfo(
+                "Ключ хостинга", "Сначала задайте мастер-пароль в разделе «Безопасность».")
+            return
+        if not vault.is_unlocked:
+            messagebox.showwarning("Ключ хостинга", "Хранилище заблокировано.")
+            return
+        if vault.has_hosting_wrap():
+            if not messagebox.askyesno(
+                    "Ключ хостинга", "Ключ хостинга уже настроен. Заменить его?"):
+                return
+        generate = messagebox.askyesno(
+            "Ключ хостинга",
+            "Сгенерировать новый ключ и сохранить в отдельный файл?\n\n"
+            "Нажмите «Нет», чтобы выбрать существующий файл ключа (например, из KMS/Vault).")
+        if generate:
+            path = filedialog.asksaveasfilename(
+                title="Сохранить ключ хостинга",
+                initialfile="funpay_hosting.key", defaultextension=".key",
+                filetypes=[("Ключ хостинга", "*.key"), ("Все файлы", "*.*")])
+            if not path:
+                return
+            if self._path_inside_data_dir(path):
+                messagebox.showwarning(
+                    "Ключ хостинга",
+                    "Не сохраняйте ключ хостинга в папке data: файл ключа должен находиться "
+                    "отдельно (например, в защищённом каталоге или KMS).")
+                return
+            key = vault_mod.generate_hosting_key()
+            try:
+                vault_mod.save_hosting_key_file(path, key)
+                vault.enable_hosting_key(key)
+            except Exception as exc:  # noqa: BLE001
+                self.log.error(f"Ключ хостинга: {exc}")
+                messagebox.showerror("Ключ хостинга", f"Не удалось сохранить ключ:\n{exc}")
+                return
+            self.log.info("Ключ хостинга создан и привязан к vault")
+            self._refresh_vault_status()
+            messagebox.showinfo(
+                "Ключ хостинга",
+                f"Ключ сохранён:\n{path}\n\n"
+                "На хостинге задайте переменную окружения FUNPAY_VAULT_KEY_FILE=путь_к_этому_файлу "
+                "(или FUNPAY_VAULT_KEY=base64/hex). Тогда приложение будет запускаться без "
+                "ввода мастер-пароля даже после перезагрузки сервера.")
+            return
+        path = filedialog.askopenfilename(
+            title="Выбрать файл ключа хостинга",
+            filetypes=[("Ключ хостинга", "*.key"), ("Все файлы", "*.*")])
+        if not path:
+            return
+        try:
+            key = vault_mod.load_hosting_key_file(path)
+            vault.enable_hosting_key(key)
+        except Exception as exc:  # noqa: BLE001
+            self.log.error(f"Ключ хостинга: {exc}")
+            messagebox.showerror("Ключ хостинга", f"Не удалось привязать ключ:\n{exc}")
+            return
+        self.log.info("Ключ хостинга привязан к vault")
+        self._refresh_vault_status()
+        messagebox.showinfo(
+            "Ключ хостинга",
+            "Ключ хостинга привязан. На сервере укажите путь к этому файлу в "
+            "FUNPAY_VAULT_KEY_FILE или значение ключа в FUNPAY_VAULT_KEY.")
 
     def _set_text(self, widget, value):
         widget.delete("1.0", tk.END)
@@ -2039,6 +2447,7 @@ class FunPayBotApp(tk.Tk):
             self._set_text(widget, s.get(key))
         self._refresh_bonus_rules_tree()
         self._refresh_bonus_lot_choices()
+        self._refresh_vault_status()
 
     @staticmethod
     def _format_bonus_hours(minutes) -> str:
@@ -2751,7 +3160,8 @@ class FunPayBotApp(tk.Tk):
 
     def on_close(self):
         self._force_exit = True
-        for attr in ("_poll_after", "_accounts_resize_after", "_settings_resize_after", "_search_after"):
+        for attr in ("_poll_after", "_accounts_resize_after", "_settings_resize_after",
+                     "_search_after", "_vault_prompt_after"):
             after_id = getattr(self, attr, None)
             if after_id is not None:
                 try:
@@ -2774,6 +3184,15 @@ class FunPayBotApp(tk.Tk):
             pass
         try:
             self.log.close()
+        except Exception:  # noqa: BLE001
+            pass
+        if getattr(self, "vault", None) is not None:
+            try:
+                self.vault.lock()
+            except Exception:  # noqa: BLE001
+                pass
+        try:
+            secrets_mod.set_vault(None)
         except Exception:  # noqa: BLE001
             pass
         if self._tray_icon is not None:

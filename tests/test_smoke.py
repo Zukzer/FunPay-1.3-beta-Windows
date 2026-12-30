@@ -20,8 +20,28 @@ class SmokeTests(unittest.TestCase):
         self.assertTrue(hasattr(settings, "Settings"))
         self.assertTrue(hasattr(storage, "AccountStorage"))
         self.assertTrue(hasattr(secrets, "protect"))
-        self.assertEqual(version.APP_VERSION, "1.4.2 beta")
+        self.assertEqual(version.APP_VERSION, "1.5 beta")
         self.assertEqual(os.path.abspath(app.BASE_DIR), os.path.abspath(BASE))
+
+    def test_backup_rotation_keeps_newest_per_type(self):
+        import app
+        with tempfile.TemporaryDirectory() as tmp:
+            for i in range(3):
+                for prefix, ext in (("accounts-", ".db"), ("config-", ".json"),
+                                    ("vault-", ".json")):
+                    name = f"{prefix}2026010{i}-000000{ext}"
+                    with open(os.path.join(tmp, name), "w", encoding="utf-8") as f:
+                        f.write("x")
+            with open(os.path.join(tmp, "FunPay-before-update.exe"), "wb") as f:
+                f.write(b"exe")
+            app.FunPayBotApp._rotate_backups(tmp, keep=2)
+            names = sorted(os.listdir(tmp))
+            self.assertEqual(len([n for n in names if n.startswith("accounts-")]), 2)
+            self.assertEqual(len([n for n in names if n.startswith("config-")]), 2)
+            self.assertEqual(len([n for n in names if n.startswith("vault-")]), 2)
+            self.assertIn("FunPay-before-update.exe", names)
+            self.assertNotIn("accounts-20260100-000000.db", names)
+            self.assertIn("accounts-20260102-000000.db", names)
 
     def test_gui_constructs_and_closes(self):
         import tkinter as tk
@@ -55,7 +75,7 @@ class SmokeTests(unittest.TestCase):
 
             window = app.FunPayBotApp()
             window.update()
-            self.assertIn("1.4.2 beta", window.title())
+            self.assertIn("1.5 beta", window.title())
             tabs = [window.notebook.tab(t, "text") for t in window.notebook.tabs()]
             self.assertEqual(tabs, ["Аккаунты", "Аренды", "Заказы и статистика",
                                     "Настройки", "Журнал"])

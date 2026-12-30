@@ -5,7 +5,7 @@ import os
 import zipfile
 
 BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-VERSION_SLUG = "1.4.2-beta"
+VERSION_SLUG = "1.5-beta"
 RELEASE_DIR = os.path.join(BASE_DIR, "release")
 WIN_ZIP_NAME = f"FunPay-{VERSION_SLUG}-win64.zip"
 SOURCE_ZIP_NAME = f"FunPay-{VERSION_SLUG}-source.zip"
@@ -28,10 +28,21 @@ def add_file(zf: zipfile.ZipFile, relative_path: str, arcname: str) -> None:
     zf.write(full_path, arcname)
 
 
+def add_screenshots(zf: zipfile.ZipFile, target_root: str) -> None:
+    screenshots_dir = os.path.join(BASE_DIR, "assets", "screenshots")
+    if not os.path.isdir(screenshots_dir):
+        return
+    for entry in sorted(os.listdir(screenshots_dir)):
+        if entry.lower().endswith((".png", ".jpg", ".jpeg")):
+            relative_path = f"assets/screenshots/{entry}"
+            add_file(zf, relative_path, f"{target_root}/{relative_path}")
+
+
 def build_win_zip(exe_path: str, target: str) -> None:
     with zipfile.ZipFile(target, "w", zipfile.ZIP_DEFLATED, compresslevel=9) as zf:
         zf.write(exe_path, f"{WIN_ROOT}/FunPay.exe")
         add_file(zf, "README.md", f"{WIN_ROOT}/README.md")
+        add_screenshots(zf, WIN_ROOT)
 
 
 def build_source_zip(target: str) -> None:
@@ -43,11 +54,13 @@ def build_source_zip(target: str) -> None:
         "install.bat",
         "start.bat",
         "build_exe.bat",
+        "FunPay.spec",
         "assets/funpay.ico",
         ".github/workflows/tests.yml",
         "tools/make_icon.py",
         "tools/make_version_info.py",
         "tools/package_release.py",
+        "tools/vault_cli.py",
     ]
     with zipfile.ZipFile(target, "w", zipfile.ZIP_DEFLATED, compresslevel=9) as zf:
         for relative_path in root_files:
@@ -57,6 +70,7 @@ def build_source_zip(target: str) -> None:
             for entry in sorted(os.listdir(folder_path)):
                 if entry.endswith(".py") and os.path.isfile(os.path.join(folder_path, entry)):
                     add_file(zf, f"{folder}/{entry}", f"{SOURCE_ROOT}/{folder}/{entry}")
+        add_screenshots(zf, SOURCE_ROOT)
 
 
 def main() -> None:
