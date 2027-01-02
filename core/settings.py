@@ -35,6 +35,9 @@ DEFAULT_SETTINGS = {
     "auto_reply_rules": "",        # строки вида «слово1, слово2 | текст ответа»
     "auto_reply_delay": 0,         # задержка перед автоответом, секунд
     "auto_reply_cooldown_minutes": 60,  # не отвечать повторно в тот же чат раньше времени
+    "auto_reply_scenarios": True,   # встроенные сценарии для типовых вопросов
+    "auto_replace_enabled": True,   # автозамена аккаунта по жалобе покупателя
+    "auto_replace_window_hours": 48,  # окно автозамены после покупки, часов (0 = без ограничения)
     "work_hours_enabled": False,   # учитывать рабочие часы
     "work_hours_start": "09:00",
     "work_hours_end": "23:00",
@@ -80,7 +83,12 @@ DEFAULT_SETTINGS = {
 
     # ---------- Отзывы ----------
     "review_reply_enabled": False,
-    "review_reply_text": "Спасибо за отзыв!",
+    # Шаблон для покупки (историческое имя review_reply_text сохранено для совместимости)
+    "review_reply_text": "Спасибо за покупку! Будем рады видеть вас снова.",
+    # Шаблон для аренды: подставляются {rent_label}, {rent_duration}, {thanks} и др.
+    "review_reply_rental_text": (
+        "Спасибо за аренду! Срок аренды: {rent_duration} Будем рады видеть вас снова."
+    ),
     "review_reply_rating_mode": "positive",   # all / positive
     "review_bonus_enabled": True,
     "review_bonus_minutes": 60,
@@ -91,6 +99,7 @@ DEFAULT_SETTINGS = {
 
     # ---------- Проверка аккаунтов ----------
     "account_check_enabled": True,
+    "pre_delivery_check": False,   # проверять аккаунт в Steam перед выдачей
     "account_check_interval_hours": 3,
     "rental_auto_change_password": True,
     "imap_host": "",               # пусто = автоопределение по домену почты
@@ -118,6 +127,15 @@ class Settings:
                     with open(self.path, "r", encoding="utf-8") as f:
                         loaded = json.load(f)
                     if isinstance(loaded, dict):
+                        loaded = dict(loaded)
+                        # Миграция 1.6 beta: старое общее поле становится шаблоном покупки,
+                        # для аренды добавляется отдельный шаблон. Старый дефолт заменяем
+                        # новыми осмысленными шаблонами, пользовательский текст сохраняем.
+                        if "review_reply_rental_text" not in loaded:
+                            old_reply = loaded.get("review_reply_text")
+                            if old_reply is None or str(old_reply).strip() == "Спасибо за отзыв!":
+                                loaded["review_reply_text"] = DEFAULT_SETTINGS["review_reply_text"]
+                            loaded["review_reply_rental_text"] = DEFAULT_SETTINGS["review_reply_rental_text"]
                         merged = dict(DEFAULT_SETTINGS)
                         for key in DEFAULT_SETTINGS:
                             if key in loaded:

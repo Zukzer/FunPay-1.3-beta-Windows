@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""FunPay 1.5 beta — приложение для автоматизации продаж на FunPay.
+"""FunPay 1.6 beta — приложение для автоматизации продаж на FunPay.
 
 Запуск: FunPay.exe (собранная версия), python app.py или start.bat. Интерфейс на
 русском, данные хранятся локально в папке data рядом с приложением. Золотой
@@ -32,13 +32,16 @@ from core.storage import (
 )
 from core.logger import EventLog, archive_previous_log
 from core.importer import (
-    parse_text_records, parse_csv_records_with_lot, read_text_file, export_csv,
-    export_csv_safe, parse_mafile,
+    parse_text_records, parse_csv_records_with_lot, parse_csv_records_with_lot_cost,
+    read_text_file, export_csv, export_csv_safe, parse_mafile,
+    find_account_details_for_login,
 )
 from core.engine import (
     FunPayEngine, parse_time_hhmm, parse_rental_plans, parse_duration_minutes,
     parse_review_bonus_rules, format_ts, format_duration_minutes,
+    render_delivery_preview,
 )
+from core.steamguard import generate_steam_guard_code
 from core.notifications import validate_lolka_webhook_url, send_lolka_webhook
 from core import autostart as autostart_mod
 from core import updater as updater_mod
@@ -46,6 +49,8 @@ from core import theme
 from core import withdrawal as withdrawal_mod
 from core import vault as vault_mod
 from core import secrets as secrets_mod
+from core import lots as lots_mod
+from core import warehouse_backup as warehouse_backup_mod
 
 DATA_DIR = os.path.join(BASE_DIR, "data")
 CONFIG_PATH = os.path.join(DATA_DIR, "config.json")
@@ -125,6 +130,7 @@ class FunPayBotApp(tk.Tk):
         self._ui_queue = queue.Queue()
         self._test_results = queue.Queue()
         self._withdraw_results = queue.Queue()
+        self._lot_price_results = queue.Queue()
         self._lolka_results = queue.Queue()
         self._update_results = queue.Queue()
         self._update_busy = False
@@ -598,6 +604,7 @@ class FunPayBotApp(tk.Tk):
         self.v_backup = tk.StringVar()
         self.v_region = tk.StringVar()
         self.v_note = tk.StringVar()
+        self.v_cost = tk.StringVar()
 
         ttk.Label(form, text="Ключ лота / ID / часть названия:").grid(row=0, column=0, sticky="w", pady=2)
         ttk.Entry(form, textvariable=self.v_lot, width=76).grid(
@@ -621,8 +628,13 @@ class FunPayBotApp(tk.Tk):
         form.columnconfigure(1, weight=1)
         form.columnconfigure(3, weight=1)
 
+        ttk.Label(form, text="Цена закупки (необязательно):").grid(
+            row=5, column=0, sticky="w", pady=2)
+        ttk.Entry(form, textvariable=self.v_cost, width=30).grid(
+            row=5, column=1, sticky="we", padx=6, pady=2)
+
         btns = ttk.Frame(form)
-        btns.grid(row=5, column=0, columnspan=4, sticky="w", pady=6)
+        btns.grid(row=6, column=0, columnspan=4, sticky="w", pady=6)
         ttk.Button(btns, text="Добавить", command=self.on_add_account).pack(side=tk.LEFT, padx=2)
         ttk.Button(btns, text="Импорт из текста", command=self.on_import_text).pack(side=tk.LEFT, padx=2)
         ttk.Button(btns, text="Импорт из CSV", command=self.on_import_csv).pack(side=tk.LEFT, padx=2)
@@ -663,6 +675,9 @@ class FunPayBotApp(tk.Tk):
         ttk.Button(ops_frame2, text="Экспорт без паролей", command=self.on_export_csv_safe).pack(side=tk.LEFT, padx=2)
         ttk.Button(ops_frame2, text="Экспорт CSV", command=self.on_export_csv).pack(side=tk.LEFT, padx=2)
         ttk.Button(ops_frame2, text="Проверить свободные", command=self.on_check_free_accounts).pack(side=tk.LEFT, padx=2)
+        ttk.Button(ops_frame2, text="Проверить дубли", command=self.on_check_duplicates).pack(side=tk.LEFT, padx=2)
+        ttk.Button(ops_frame2, text="Резервная копия", command=self.on_backup_warehouse).pack(side=tk.LEFT, padx=2)
+        ttk.Button(ops_frame2, text="Восстановить", command=self.on_restore_warehouse).pack(side=tk.LEFT, padx=2)
         self.check_progress_var = tk.StringVar(value="")
         ttk.Label(ops_frame2, textvariable=self.check_progress_var, foreground=theme.MUTED).pack(side=tk.RIGHT, padx=4)
 
@@ -670,8 +685,15 @@ class FunPayBotApp(tk.Tk):
         ttk.Label(parent, textvariable=self.stock_var, wraplength=980,
                   foreground=theme.TEXT).pack(anchor="w", pady=(4, 2))
 
+        # Таблица и карточка в вертикальном PanedWindow: границу между ними
+        # можно перетаскивать мышью, меняя высоту таблицы.
+        self.accounts_paned = ttk.Panedwindow(parent, orient=tk.VERTICAL)
+        self.accounts_paned.pack(fill=tk.BOTH, expand=True, pady=(4, 0))
+        tree_frame = ttk.Frame(self.accounts_paned)
+        self.accounts_paned.add(tree_frame, weight=1)
+
         columns = ("id", "lot_key", "login", "email", "sg", "status", "note")
-        self.tree = ttk.Treeview(parent, columns=columns, show="headings", height=6,
+        self.tree = ttk.Treeview(tree_frame, columns=columns, show="headings", height=6,
                                  selectmode="extended")
         headers = {"id": "ID", "lot_key": "Ключ лота", "login": "Логин",
                    "email": "Почта", "sg": "Steam Guard", "status": "Статус", "note": "Заметка"}
@@ -685,9 +707,15 @@ class FunPayBotApp(tk.Tk):
             self.tree.heading(col, text=headers[col],
                               command=lambda c=col: self._sort_accounts(c))
             self.tree.column(col, width=widths[col], anchor="w")
-        self.tree.pack(fill=tk.BOTH, expand=True, pady=4)
+        self.tree.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
         self.tree.bind("<<TreeviewSelect>>", lambda e: self._update_account_card())
-        scroll = ttk.Scrollbar(self.tree, orient="vertical", command=self.tree.yview)
+        self.tree.bind("<Button-3>", self._on_account_context_menu)
+        self.tree.bind("<Double-1>", self._on_account_double_click)
+        self.tree.bind("<Control-c>", self._on_tree_copy_login)
+        self.tree.bind("<Control-Shift-c>", self._on_tree_copy_password)
+        self.tree.bind("<Control-g>", self._on_tree_copy_guard)
+        self.tree.bind("<F2>", self._on_tree_edit)
+        scroll = ttk.Scrollbar(tree_frame, orient="vertical", command=self.tree.yview)
         self.tree.configure(yscrollcommand=scroll.set)
         scroll.pack(side=tk.RIGHT, fill=tk.Y)
 
@@ -698,14 +726,14 @@ class FunPayBotApp(tk.Tk):
             "login": tk.StringVar(), "password": tk.StringVar(),
             "email": tk.StringVar(), "sg": tk.StringVar(),
             "status": tk.StringVar(), "check": tk.StringVar(),
-            "rent": tk.StringVar(),
+            "rent": tk.StringVar(), "cost": tk.StringVar(),
         }
-        card = ttk.LabelFrame(parent, text="Карточка аккаунта", padding=6)
-        card.pack(fill=tk.X, pady=(2, 0))
+        card = ttk.LabelFrame(self.accounts_paned, text="Карточка аккаунта", padding=6)
+        self.accounts_paned.add(card, weight=0)
         card_rows = [
             ("title", "ID / лот:"), ("login", "Логин:"), ("password", "Пароль:"),
             ("email", "Почта:"), ("sg", "Steam Guard:"), ("status", "Статус:"),
-            ("check", "Проверка:"), ("rent", "Аренда:"),
+            ("check", "Проверка:"), ("rent", "Аренда:"), ("cost", "Цена закупки:"),
         ]
         for row, (key, label) in enumerate(card_rows):
             ttk.Label(card, text=label).grid(row=row, column=0, sticky="w", padx=(0, 4), pady=1)
@@ -724,11 +752,19 @@ class FunPayBotApp(tk.Tk):
                    command=self.on_mark_verified).pack(side=tk.LEFT, padx=2)
         ttk.Button(card_btns, text="Редактировать",
                    command=self.on_edit_account).pack(side=tk.LEFT, padx=2)
+        card_copy_btns = ttk.Frame(card)
+        card_copy_btns.grid(row=len(card_rows) + 1, column=0, columnspan=3, sticky="w", pady=(4, 0))
+        ttk.Button(card_copy_btns, text="Копировать логин",
+                   command=lambda: self.on_copy_account_field("login")).pack(side=tk.LEFT, padx=2)
+        ttk.Button(card_copy_btns, text="Копировать пароль",
+                   command=lambda: self.on_copy_account_field("password")).pack(side=tk.LEFT, padx=2)
+        ttk.Button(card_copy_btns, text="Копировать Steam Guard",
+                   command=lambda: self.on_copy_account_field("steam_guard")).pack(side=tk.LEFT, padx=2)
 
     def _clear_account_form(self):
         for var in (self.v_lot, self.v_login, self.v_password, self.v_secret,
                     self.v_email, self.v_email_password, self.v_backup,
-                    self.v_region, self.v_note):
+                    self.v_region, self.v_note, self.v_cost):
             var.set("")
 
     def on_add_account(self):
@@ -738,10 +774,18 @@ class FunPayBotApp(tk.Tk):
         if not lot_key or not login or not password:
             messagebox.showwarning("Не хватает данных", "Заполните ключ лота (ID/название), логин и пароль.")
             return
+        try:
+            purchase_cost = float(self.v_cost.get().strip().replace(",", ".") or 0)
+            if purchase_cost < 0:
+                raise ValueError
+        except ValueError:
+            messagebox.showwarning("Не хватает данных", "Цена закупки должна быть числом (0 или больше).")
+            return
         self.storage.add(
             lot_key, login, password, self.v_secret.get().strip(), self.v_note.get().strip(),
             email=self.v_email.get().strip(), email_password=self.v_email_password.get(),
             backup_codes=self.v_backup.get().strip(), region=self.v_region.get().strip(),
+            purchase_cost=purchase_cost,
         )
         self.log.info(f"Добавлен аккаунт: {login} (лот: {lot_key})")
         self._clear_account_form()
@@ -789,7 +833,7 @@ class FunPayBotApp(tk.Tk):
             return
         try:
             text = read_text_file(path)
-            rows, csv_lot = parse_csv_records_with_lot(text)
+            rows, csv_lot = parse_csv_records_with_lot_cost(text)
             lot_key = (csv_lot or self.v_lot.get()).strip()
             if not lot_key:
                 messagebox.showwarning(
@@ -931,7 +975,7 @@ class FunPayBotApp(tk.Tk):
                 self.card_vars["title"].set(f"Выбрано аккаунтов: {len(selected)}")
             else:
                 self.card_vars["title"].set("Выберите один аккаунт в списке")
-            for key in ("login", "password", "email", "sg", "status", "check", "rent"):
+            for key in ("login", "password", "email", "sg", "status", "check", "rent", "cost"):
                 self.card_vars[key].set("")
             return
         acc = self.storage.get_account(account_id)
@@ -950,6 +994,11 @@ class FunPayBotApp(tk.Tk):
         self.card_vars["password"].set(shown_password)
         self.card_vars["email"].set(acc.get("email") or "—")
         self.card_vars["sg"].set("да" if (acc.get("steam_guard") or "").strip() else "нет")
+        try:
+            cost_value = float(acc.get("purchase_cost") or 0)
+        except (TypeError, ValueError):
+            cost_value = 0.0
+        self.card_vars["cost"].set(f"{cost_value:.2f}")
         status = acc.get("status") or ""
         self.card_vars["status"].set(status)
         if acc.get("last_check_at"):
@@ -983,17 +1032,21 @@ class FunPayBotApp(tk.Tk):
         win = tk.Toplevel(self)
         win.configure(bg=theme.BG)
         win.title("Импорт maFile")
-        win.geometry("620x260")
+        win.geometry("620x310")
         ttk.Label(win, padding=8, text="Ключ лота для импортируемых аккаунтов:").pack(anchor="w")
         lot_var = tk.StringVar(value=self.v_lot.get())
         ttk.Entry(win, textvariable=lot_var, width=50).pack(padx=8, anchor="w")
-        ttk.Label(win, padding=(8, 8), text="Пароль аккаунта (если в maFile нет пароля; можно указать один для всех):").pack(anchor="w")
+        ttk.Label(
+            win, padding=(8, 8), wraplength=580, justify="left",
+            text="Пароль аккаунта (необязательно: если в maFile или рядом logpass.txt его нет; можно указать один для всех):",
+        ).pack(anchor="w")
         password_var = tk.StringVar(value=self.v_password.get())
         ttk.Entry(win, textvariable=password_var, width=40, show="*").pack(padx=8, anchor="w")
         ttk.Label(
-            win, padding=8, foreground=theme.MUTED,
+            win, padding=8, foreground=theme.MUTED, wraplength=580, justify="left",
             text=f"Выбрано файлов: {len(paths)}. Из maFile берутся логин, shared_secret "
-                 "и identity_secret. Пароль в maFile обычно отсутствует.",
+                 "и identity_secret. Пароль, почта и пароль почты подтягиваются из maFile "
+                 "или из соседних logpass.txt/passwords.txt/accounts.csv по логину.",
         ).pack(anchor="w")
 
         def do_import():
@@ -1004,6 +1057,8 @@ class FunPayBotApp(tk.Tk):
             shared_password = password_var.get()
             added = 0
             skipped = 0
+            auto_passwords = 0
+            auto_emails = 0
             errors = []
             for path in paths:
                 try:
@@ -1012,17 +1067,31 @@ class FunPayBotApp(tk.Tk):
                     if self.storage.login_exists(lot_key, login):
                         skipped += 1
                         continue
-                    password = data.get("password") or shared_password or ""
+                    sidecar = find_account_details_for_login(path, login)
+                    password = (data.get("password") or sidecar.get("password")
+                                or shared_password or "")
+                    email = (data.get("email") or sidecar.get("email")
+                             or self.v_email.get().strip())
+                    email_password = (data.get("email_password") or sidecar.get("email_password")
+                                      or self.v_email_password.get())
+                    if data.get("password") or sidecar.get("password"):
+                        auto_passwords += 1
+                    if data.get("email") or sidecar.get("email"):
+                        auto_emails += 1
                     self.storage.add(
                         lot_key, login, password, data["steam_guard"], note="Импорт maFile",
-                        email=self.v_email.get().strip(), email_password=self.v_email_password.get(),
+                        email=email, email_password=email_password,
                         backup_codes=self.v_backup.get().strip(), region=self.v_region.get().strip(),
                         identity_secret=data.get("identity_secret") or "",
                     )
                     added += 1
                 except Exception as exc:  # noqa: BLE001
                     errors.append(f"{os.path.basename(path)}: {exc}")
-            self.log.info(f"Импорт maFile (лот {lot_key}): добавлено {added}, пропущено дублей {skipped}, ошибок {len(errors)}")
+            self.log.info(
+                f"Импорт maFile (лот {lot_key}): добавлено {added}, пропущено дублей {skipped}, "
+                f"ошибок {len(errors)}, паролей подтянуто автоматически {auto_passwords}, "
+                f"почт подтянуто автоматически {auto_emails}"
+            )
             if errors:
                 messagebox.showwarning(
                     "Импорт maFile",
@@ -1102,6 +1171,7 @@ class FunPayBotApp(tk.Tk):
             ("Резервные коды:", "backup_codes", acc.get("backup_codes") or ""),
             ("Регион:", "region", acc.get("region") or ""),
             ("Заметка:", "note", acc.get("note") or ""),
+            ("Цена закупки:", "purchase_cost", str(acc.get("purchase_cost") or "0")),
         ]
         vars_map = {}
         for row, (label, key, value) in enumerate(fields):
@@ -1119,6 +1189,14 @@ class FunPayBotApp(tk.Tk):
             if not lot_key or not login:
                 messagebox.showwarning("Редактирование", "Ключ лота и логин обязательны.", parent=win)
                 return
+            try:
+                purchase_cost = float(vars_map["purchase_cost"].get().strip().replace(",", ".") or 0)
+                if purchase_cost < 0:
+                    raise ValueError
+            except ValueError:
+                messagebox.showwarning("Редактирование",
+                                       "Цена закупки должна быть числом (0 или больше).", parent=win)
+                return
             self.storage.update_account(
                 account_id,
                 lot_key=lot_key, login=login, password=vars_map["password"].get(),
@@ -1128,6 +1206,7 @@ class FunPayBotApp(tk.Tk):
                 backup_codes=vars_map["backup_codes"].get().strip(),
                 region=vars_map["region"].get().strip(),
                 note=vars_map["note"].get().strip(),
+                purchase_cost=purchase_cost,
             )
             self.log.info(f"Аккаунт №{account_id} отредактирован")
             self._refresh_accounts()
@@ -1301,6 +1380,484 @@ class FunPayBotApp(tk.Tk):
             self.log.error(f"Ошибка экспорта CSV: {exc}")
             messagebox.showerror("Ошибка", f"Не удалось сохранить CSV:\n{exc}")
 
+    # ---------- Копирование, дубли, резервная копия, цены лотов ----------
+    def _clear_copy_status(self):
+        if hasattr(self, "check_progress_var"):
+            if str(self.check_progress_var.get()).startswith("Скопировано:"):
+                self.check_progress_var.set("")
+
+    def on_copy_account_field(self, field):
+        account_id = self._selected_account_id()
+        if account_id is None:
+            messagebox.showinfo("Копирование", "Выберите один аккаунт в списке.")
+            return False
+        acc = self.storage.get_account(account_id)
+        if not acc:
+            messagebox.showwarning("Копирование", "Аккаунт не найден.")
+            return False
+        if field == "login":
+            value = str(acc.get("login") or "").strip()
+            label = "логин"
+        elif field == "password":
+            value = str(acc.get("password") or "")
+            label = "пароль"
+        elif field == "steam_guard":
+            secret = str(acc.get("steam_guard") or "").strip()
+            if not secret:
+                messagebox.showwarning("Steam Guard", "У выбранного аккаунта нет секрета Steam Guard.")
+                return False
+            try:
+                value = generate_steam_guard_code(secret)
+            except Exception as exc:  # noqa: BLE001
+                messagebox.showerror("Steam Guard", f"Не удалось сгенерировать код: {exc}")
+                return False
+            label = "код Steam Guard"
+        else:
+            return False
+        if not value:
+            messagebox.showinfo("Копирование", f"У выбранного аккаунта не указан {label}.")
+            return False
+        try:
+            self.clipboard_clear()
+            self.clipboard_append(value)
+            self.update_idletasks()
+        except Exception as exc:  # noqa: BLE001
+            messagebox.showerror("Копирование", f"Не удалось скопировать: {exc}")
+            return False
+        self.log.info(f"Скопирован {label} аккаунта №{account_id} в буфер обмена")
+        if hasattr(self, "check_progress_var"):
+            self.check_progress_var.set(f"Скопировано: {label}")
+            self.after(2500, self._clear_copy_status)
+        return True
+
+    def _on_account_context_menu(self, event):
+        iid = self.tree.identify_row(event.y)
+        if not iid:
+            return
+        if iid not in self.tree.selection():
+            self.tree.selection_set(iid)
+        self.tree.focus(iid)
+        self._update_account_card()
+        menu = tk.Menu(self, tearoff=0)
+        menu.add_command(label="Копировать логин (Ctrl+C)",
+                         command=lambda: self.on_copy_account_field("login"))
+        menu.add_command(label="Копировать пароль (Ctrl+Shift+C)",
+                         command=lambda: self.on_copy_account_field("password"))
+        menu.add_command(label="Копировать Steam Guard (Ctrl+G)",
+                         command=lambda: self.on_copy_account_field("steam_guard"))
+        menu.add_separator()
+        menu.add_command(label="Редактировать (F2 / двойной клик)",
+                         command=self.on_edit_account)
+        menu.add_command(label="Проверить сейчас",
+                         command=lambda: self.on_check_account(False))
+        try:
+            menu.tk_popup(event.x_root, event.y_root)
+        finally:
+            menu.grab_release()
+
+    def _on_account_double_click(self, event):
+        if self.tree.identify_region(event.x, event.y) != "cell":
+            return
+        iid = self.tree.identify_row(event.y)
+        if not iid:
+            return
+        self.tree.selection_set(iid)
+        self.tree.focus(iid)
+        self._update_account_card()
+        self.on_edit_account()
+
+    def _on_tree_copy_login(self, _event=None):
+        if self.tree.selection():
+            self.on_copy_account_field("login")
+        return "break"
+
+    def _on_tree_copy_password(self, _event=None):
+        if self.tree.selection():
+            self.on_copy_account_field("password")
+        return "break"
+
+    def _on_tree_copy_guard(self, _event=None):
+        if self.tree.selection():
+            self.on_copy_account_field("steam_guard")
+        return "break"
+
+    def _on_tree_edit(self, _event=None):
+        self.on_edit_account()
+        return "break"
+
+    def on_check_duplicates(self):
+        groups = self.storage.duplicate_login_groups()
+        if not groups:
+            messagebox.showinfo("Проверка дублей",
+                                "Аккаунтов с одинаковым логином в разных лотах не найдено.")
+            return
+        lines = []
+        for group in groups[:30]:
+            entries = [
+                f"лот {item['lot_key']} (ID {item['id']}, {item['status']})"
+                for item in group["items"]
+            ]
+            lines.append(f"{group['login']}: " + ", ".join(entries))
+        if len(groups) > 30:
+            lines.append(f"... и ещё {len(groups) - 30} логинов")
+        self.log.warn(f"Найдены дубликаты логинов по лотам: {len(groups)}")
+        messagebox.showwarning(
+            "Проверка дублей",
+            f"Найдены одинаковые логины ({len(groups)}):\n\n" + "\n".join(lines),
+        )
+
+    def on_backup_warehouse(self):
+        if not os.path.isfile(DB_PATH):
+            messagebox.showwarning("Резервная копия", "База склада ещё не создана.")
+            return
+        stamp = time.strftime("%Y%m%d-%H%M%S")
+        path = filedialog.asksaveasfilename(
+            title="Сохранить резервную копию склада",
+            defaultextension=".zip",
+            initialfile=f"funpay-warehouse-{stamp}.zip",
+            filetypes=[("ZIP архивы", "*.zip")],
+        )
+        if not path:
+            return
+        try:
+            self.storage.checkpoint()
+            included = warehouse_backup_mod.create_backup_zip(
+                path, DB_PATH, self._vault_file_path())
+            self.log.info(
+                f"Резервная копия склада сохранена: {path} ({', '.join(included)})")
+            messagebox.showinfo(
+                "Резервная копия",
+                f"Резервная копия склада сохранена:\n{path}\n\n"
+                "В архиве зашифрованные данные — храните его в надёжном месте.",
+            )
+        except Exception as exc:  # noqa: BLE001
+            self.log.error(f"Ошибка резервной копии склада: {exc}")
+            messagebox.showerror("Резервная копия", f"Не удалось сохранить копию:\n{exc}")
+
+    def on_restore_warehouse(self):
+        if getattr(self.engine, "running", False):
+            messagebox.showwarning(
+                "Восстановление склада",
+                "Сначала остановите движок — иначе база может быть перезаписана.")
+            return
+        path = filedialog.askopenfilename(
+            title="Выберите резервную копию склада",
+            filetypes=[("ZIP архивы", "*.zip"), ("Все файлы", "*.*")],
+        )
+        if not path:
+            return
+        try:
+            payload = warehouse_backup_mod.read_backup_zip(path)
+        except Exception as exc:  # noqa: BLE001
+            messagebox.showerror("Восстановление склада", f"Не удалось прочитать архив:\n{exc}")
+            return
+        if not messagebox.askyesno(
+            "Восстановление склада",
+            "Текущий склад будет заменён данными из архива.\n"
+            "Текущая база будет сохранена в data/backups. Продолжить?",
+        ):
+            return
+        vault_path = self._vault_file_path()
+        vault_changed = False
+        try:
+            self.storage.checkpoint()
+            self.storage.close()
+            backup_dir = os.path.join(DATA_DIR, "backups")
+            os.makedirs(backup_dir, exist_ok=True)
+            stamp = time.strftime("%Y%m%d-%H%M%S")
+            if os.path.isfile(DB_PATH):
+                shutil.copy2(DB_PATH, os.path.join(backup_dir, f"accounts-before-restore-{stamp}.db"))
+            if os.path.isfile(vault_path):
+                shutil.copy2(vault_path, os.path.join(backup_dir, f"vault-before-restore-{stamp}.json"))
+            old_vault = None
+            if os.path.isfile(vault_path):
+                with open(vault_path, "rb") as f:
+                    old_vault = f.read()
+            with open(DB_PATH, "wb") as f:
+                f.write(payload[warehouse_backup_mod.DB_NAME])
+            for suffix in ("-wal", "-shm"):
+                side = DB_PATH + suffix
+                if os.path.exists(side):
+                    os.remove(side)
+            new_vault = payload.get(warehouse_backup_mod.VAULT_NAME)
+            if new_vault is not None:
+                if new_vault != old_vault:
+                    vault_changed = True
+                with open(vault_path, "wb") as f:
+                    f.write(new_vault)
+            self.storage = AccountStorage(DB_PATH)
+            self.engine.storage = self.storage
+            self._refresh_accounts()
+            self._refresh_orders()
+            self._refresh_rentals()
+            self.log.info(f"Склад восстановлен из резервной копии: {path}")
+            message = (
+                "Склад восстановлен. Текущая база перед заменой сохранена в data/backups."
+            )
+            if vault_changed:
+                message += (
+                    "\nФайл vault.json отличался — перезапустите приложение, "
+                    "чтобы секреты расшифровывались новым хранилищем."
+                )
+                self.log.warn(
+                    "При восстановлении склада изменён vault.json — требуется перезапуск приложения.")
+            messagebox.showinfo("Восстановление склада", message)
+        except Exception as exc:  # noqa: BLE001
+            try:
+                self.storage = AccountStorage(DB_PATH)
+                self.engine.storage = self.storage
+            except Exception:  # noqa: BLE001
+                pass
+            self.log.error(f"Ошибка восстановления склада: {exc}")
+            messagebox.showerror("Восстановление склада", f"Не удалось восстановить склад:\n{exc}")
+
+    def on_manage_lot_prices(self):
+        token = self.s_golden.get().strip() or str(self.settings.get("golden_key") or "").strip()
+        if not token:
+            messagebox.showwarning("Цены лотов", "Вставьте и сохраните золотой ключ FunPay.")
+            return
+        while True:
+            try:
+                self._lot_price_results.get_nowait()
+            except queue.Empty:
+                break
+        win = tk.Toplevel(self)
+        win.title("Массовое изменение цен лотов")
+        win.configure(bg=theme.BG)
+        win.geometry("900x560")
+        win.transient(self)
+        win.bind("<Escape>", lambda _event: win.destroy())
+        body = ttk.Frame(win, padding=12)
+        body.pack(fill=tk.BOTH, expand=True)
+        ttk.Label(body, text="Лоты FunPay", foreground=theme.ACCENT,
+                  font=(theme.FONT, 12, "bold")).pack(anchor="w")
+        status_var = tk.StringVar(value="Загрузка лотов...")
+        ttk.Label(body, textvariable=status_var, foreground=theme.MUTED,
+                  wraplength=860, justify=tk.LEFT).pack(anchor="w", pady=(2, 6))
+
+        tree_wrap = ttk.Frame(body)
+        tree_wrap.pack(fill=tk.BOTH, expand=True)
+        columns = ("id", "title", "price", "category")
+        tree = ttk.Treeview(tree_wrap, columns=columns, show="headings", height=10,
+                            selectmode="extended")
+        headers = {"id": "ID", "title": "Название", "price": "Цена",
+                   "category": "Категория"}
+        widths = {"id": 80, "title": 410, "price": 100, "category": 210}
+        for col in columns:
+            tree.heading(col, text=headers[col])
+            tree.column(col, width=widths[col], anchor="w")
+        tree.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+        scroll = ttk.Scrollbar(tree_wrap, orient="vertical", command=tree.yview)
+        tree.configure(yscrollcommand=scroll.set)
+        scroll.pack(side=tk.RIGHT, fill=tk.Y)
+
+        controls = ttk.Frame(body)
+        controls.pack(fill=tk.X, pady=(10, 0))
+        ttk.Label(controls, text="Операция:").pack(side=tk.LEFT)
+        mode_var = tk.StringVar(value="Наценка, %")
+        cmb_mode = ttk.Combobox(controls, textvariable=mode_var, state="readonly", width=16,
+                                values=("Наценка, %", "Скидка, %"))
+        cmb_mode.pack(side=tk.LEFT, padx=6)
+        ttk.Label(controls, text="Процент:").pack(side=tk.LEFT)
+        pct_var = tk.StringVar(value="10")
+        ttk.Entry(controls, textvariable=pct_var, width=8).pack(side=tk.LEFT, padx=6)
+        ttk.Label(controls, text="Выделите лоты (Ctrl/Shift) и нажмите «Применить».",
+                  foreground=theme.MUTED).pack(side=tk.LEFT, padx=(10, 0))
+
+        btn_row = ttk.Frame(body)
+        btn_row.pack(fill=tk.X, pady=(8, 0))
+        apply_btn = ttk.Button(btn_row, text="Применить к выбранным", style="Accent.TButton")
+        reload_btn = ttk.Button(btn_row, text="Обновить список")
+        close_btn = ttk.Button(btn_row, text="Закрыть", command=win.destroy)
+        apply_btn.pack(side=tk.LEFT)
+        reload_btn.pack(side=tk.LEFT, padx=6)
+        close_btn.pack(side=tk.RIGHT)
+        state = {"closed": False, "lots": {}, "busy": False}
+
+        def set_busy(busy, apply_text="Применить к выбранным"):
+            state["busy"] = busy
+            btn_state = tk.DISABLED if busy else tk.NORMAL
+            apply_btn.configure(state=btn_state, text=apply_text if busy else "Применить к выбранным")
+            reload_btn.configure(state=btn_state)
+
+        def load_lots():
+            if state["closed"]:
+                return
+            tree.delete(*tree.get_children())
+            state["lots"] = {}
+            status_var.set("Загрузка лотов...")
+            set_busy(True, "Загрузка...")
+
+            def worker():
+                try:
+                    from FunPayAPI import Account
+                    acc = Account(token).get()
+                    lots = lots_mod.list_user_lots(acc)
+                    name = getattr(acc, "username", "") or ""
+                    self._lot_price_results.put(("load", "ok", lots, name))
+                except Exception as exc:  # noqa: BLE001
+                    self._lot_price_results.put(("load", "err", [], str(exc)))
+
+            threading.Thread(target=worker, name="LotPriceLoad", daemon=True).start()
+
+        def apply_changes():
+            if state["busy"]:
+                return
+            selected = list(tree.selection())
+            if not selected:
+                messagebox.showinfo("Цены лотов",
+                                    "Выделите один или несколько лотов в списке.", parent=win)
+                return
+            mode = "markup" if mode_var.get().startswith("Наценка") else "discount"
+            try:
+                pct = float(pct_var.get().strip().replace(",", "."))
+                if pct < 0:
+                    raise ValueError
+                if mode == "discount" and pct >= 100:
+                    raise ValueError("Скидка должна быть меньше 100%.")
+            except (TypeError, ValueError) as exc:
+                messagebox.showwarning(
+                    "Цены лотов",
+                    str(exc) if isinstance(exc, ValueError) and str(exc) else "Укажите процент числом.",
+                    parent=win)
+                return
+            lots = [state["lots"][iid] for iid in selected if iid in state["lots"]]
+            action_text = (f"наценки {pct:g}%" if mode == "markup"
+                           else f"скидки {pct:g}%")
+            if not messagebox.askyesno(
+                "Подтверждение",
+                f"Применить {action_text} к выбранным лотам ({len(lots)})?\n"
+                "Цены изменятся на FunPay.",
+                parent=win,
+            ):
+                return
+            set_busy(True, "Применение...")
+            status_var.set(f"Применяется {action_text}...")
+
+            def worker():
+                try:
+                    from FunPayAPI import Account
+                    acc = Account(token).get()
+                    results = lots_mod.apply_price_changes(acc, lots, pct, mode)
+                    self._lot_price_results.put(("apply", "ok", results, ""))
+                except Exception as exc:  # noqa: BLE001
+                    self._lot_price_results.put(("apply", "err", [], str(exc)))
+
+            threading.Thread(target=worker, name="LotPriceApply", daemon=True).start()
+
+        def poll_results():
+            if state["closed"]:
+                return
+            try:
+                if not win.winfo_exists():
+                    state["closed"] = True
+                    return
+            except Exception:  # noqa: BLE001
+                state["closed"] = True
+                return
+            while True:
+                try:
+                    action, status, payload, message = self._lot_price_results.get_nowait()
+                except queue.Empty:
+                    break
+                if action == "load":
+                    set_busy(False)
+                    if status == "ok":
+                        state["lots"] = {}
+                        for lot in payload:
+                            iid = str(lot.get("id") or "")
+                            if not iid:
+                                continue
+                            state["lots"][iid] = lot
+                            try:
+                                price = float(lot.get("price") or 0)
+                            except (TypeError, ValueError):
+                                price = 0.0
+                            tree.insert("", tk.END, iid=iid,
+                                        values=(iid, lot.get("title") or "",
+                                                f"{price:.2f}", lot.get("category") or ""))
+                        status_var.set(
+                            f"Найдено лотов: {len(payload)}. Выделите нужные и укажите процент.")
+                    else:
+                        status_var.set(f"Не удалось загрузить лоты: {message}")
+                elif action == "apply":
+                    set_busy(False)
+                    if status == "ok":
+                        ok_results = [item for item in payload if item.get("ok")]
+                        failed = [item for item in payload if not item.get("ok")]
+                        for item in ok_results:
+                            iid = str(item.get("id") or "")
+                            if iid in state["lots"]:
+                                state["lots"][iid]["price"] = item.get("new_price")
+                                tree.item(iid, values=(
+                                    iid,
+                                    item.get("title") or state["lots"][iid].get("title") or "",
+                                    f"{float(item.get('new_price') or 0):.2f}",
+                                    state["lots"][iid].get("category") or "",
+                                ))
+                        self.log.info(
+                            f"Массовое изменение цен лотов: изменено {len(ok_results)}, "
+                            f"ошибок {len(failed)}")
+                        if failed:
+                            details = "\n".join(
+                                f"Лот {item.get('id')}: {item.get('error')}"
+                                for item in failed[:10])
+                            messagebox.showwarning(
+                                "Цены лотов",
+                                f"Изменено лотов: {len(ok_results)}.\nОшибки:\n{details}",
+                                parent=win)
+                            status_var.set(
+                                f"Готово: изменено {len(ok_results)}, ошибок {len(failed)}")
+                        else:
+                            messagebox.showinfo(
+                                "Цены лотов",
+                                f"Цены изменены у лотов: {len(ok_results)}.", parent=win)
+                            status_var.set(f"Готово: изменено {len(ok_results)}")
+                    else:
+                        messagebox.showerror("Цены лотов",
+                                             f"Не удалось изменить цены:\n{message}", parent=win)
+                        status_var.set("Ошибка изменения цен")
+            try:
+                if win.winfo_exists():
+                    win.after(200, poll_results)
+            except Exception:  # noqa: BLE001
+                pass
+
+        reload_btn.configure(command=load_lots)
+        apply_btn.configure(command=apply_changes)
+        win.after(100, load_lots)
+        win.after(200, poll_results)
+
+    def on_preview_delivery(self, rental=False):
+        if rental:
+            template = self._get_text(self.t_rental_delivery)
+            title = "Предпросмотр выдачи аренды"
+        else:
+            template = self._get_text(self.t_delivery)
+            title = "Предпросмотр выдачи"
+        text = render_delivery_preview(template, rental=rental)
+        win = tk.Toplevel(self)
+        win.title(title)
+        win.configure(bg=theme.BG)
+        win.geometry("620x420")
+        win.transient(self)
+        win.bind("<Escape>", lambda _event: win.destroy())
+        body = ttk.Frame(win, padding=12)
+        body.pack(fill=tk.BOTH, expand=True)
+        ttk.Label(body, text=title, foreground=theme.ACCENT,
+                  font=(theme.FONT, 12, "bold")).pack(anchor="w", pady=(0, 4))
+        ttk.Label(body, text="Пример с демонстрационными данными аккаунта:",
+                  foreground=theme.MUTED).pack(anchor="w", pady=(0, 4))
+        widget = tk.Text(body, wrap="word", height=16, width=72)
+        widget.pack(fill=tk.BOTH, expand=True, pady=6)
+        widget.insert("1.0", text)
+        widget.configure(state=tk.DISABLED)
+        try:
+            theme.style_text_widgets(win)
+        except Exception:  # noqa: BLE001
+            pass
+        ttk.Button(body, text="Закрыть", command=win.destroy).pack(anchor="e", pady=(6, 0))
+
     # ---------- Вкладка «Аренды» ----------
     def _build_rentals_tab(self):
         top = ttk.Frame(self.tab_rentals)
@@ -1310,6 +1867,8 @@ class FunPayBotApp(tk.Tk):
         ttk.Button(top, text="Завершить досрочно",
                    command=self.on_finish_rental).pack(side=tk.RIGHT, padx=2)
         ttk.Button(top, text="Продлить", command=self.on_extend_rental).pack(side=tk.RIGHT, padx=2)
+        ttk.Button(top, text="Календарь аренд",
+                   command=self.on_rental_calendar).pack(side=tk.RIGHT, padx=2)
         ttk.Button(top, text="Обновить", command=self._refresh_rentals).pack(side=tk.RIGHT, padx=2)
 
         columns = ("rental_id", "order_id", "lot_key", "account_login", "buyer",
@@ -1386,6 +1945,75 @@ class FunPayBotApp(tk.Tk):
         if self.rentals_var.get() != rentals_text:
             self.rentals_var.set(rentals_text)
 
+    def on_rental_calendar(self):
+        rentals = self.storage.active_rentals()
+        now = time.time()
+        day_start = datetime.fromtimestamp(now).replace(
+            hour=0, minute=0, second=0, microsecond=0).timestamp()
+        soon = today = tomorrow = 0
+        rows = []
+        for rental in rentals:
+            try:
+                ends = float(rental.get("ends_at") or 0)
+            except (TypeError, ValueError):
+                ends = 0.0
+            if ends < now:
+                group = "скоро истекает"
+            elif ends <= now + 86400:
+                group = "ближайшие 24 ч"
+                soon += 1
+            elif ends <= day_start + 2 * 86400:
+                group = "завтра"
+                tomorrow += 1
+            else:
+                group = "позже"
+                continue
+            if ends < day_start + 86400:
+                today += 1
+            try:
+                left_min = max(0, int((ends - now) // 60))
+            except (TypeError, ValueError):
+                left_min = 0
+            rows.append((str(rental["id"]), (
+                rental["id"], group, rental.get("order_id") or "", rental.get("lot_key") or "",
+                rental.get("account_login") or "", rental.get("buyer") or "",
+                format_ts(ends),
+                format_duration_minutes(max(1, left_min)) if left_min else "меньше мин.",
+            )))
+        win = tk.Toplevel(self)
+        win.title("Календарь аренд")
+        win.configure(bg=theme.BG)
+        win.geometry("960x500")
+        win.transient(self)
+        win.bind("<Escape>", lambda _event: win.destroy())
+        body = ttk.Frame(win, padding=10)
+        body.pack(fill=tk.BOTH, expand=True)
+        info = (f"Активных аренд: {len(rentals)} · заканчиваются в ближайшие 24 ч: {soon} · "
+                f"сегодня: {today} · завтра: {tomorrow}")
+        ttk.Label(body, text=info, foreground=theme.MUTED).pack(anchor="w", pady=(0, 6))
+        wrap = ttk.Frame(body)
+        wrap.pack(fill=tk.BOTH, expand=True)
+        columns = ("id", "group", "order", "lot", "account", "buyer", "ends", "left")
+        headers = {"id": "ID", "group": "Когда", "order": "Заказ", "lot": "Лот",
+                   "account": "Аккаунт", "buyer": "Покупатель", "ends": "Окончание",
+                   "left": "Осталось"}
+        widths = {"id": 45, "group": 120, "order": 110, "lot": 100, "account": 145,
+                  "buyer": 140, "ends": 125, "left": 95}
+        tree = ttk.Treeview(wrap, columns=columns, show="headings", height=14)
+        for col in columns:
+            tree.heading(col, text=headers[col])
+            tree.column(col, width=widths[col], anchor="w")
+        tree.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+        scroll = ttk.Scrollbar(wrap, orient="vertical", command=tree.yview)
+        tree.configure(yscrollcommand=scroll.set)
+        scroll.pack(side=tk.RIGHT, fill=tk.Y)
+        for iid, values in rows:
+            tree.insert("", tk.END, iid=iid, values=values)
+        if not rows:
+            ttk.Label(body, text="Активных аренд на ближайшие дни нет.",
+                      foreground=theme.MUTED).pack(anchor="w", pady=6)
+        ttk.Button(body, text="Закрыть", command=win.destroy).pack(anchor="e", pady=(8, 0))
+
     def _selected_rental(self):
         selected = self.rentals_tree.selection()
         if not selected:
@@ -1446,6 +2074,8 @@ class FunPayBotApp(tk.Tk):
         ttk.Button(top, text="Обновить", command=self._refresh_orders).pack(side=tk.RIGHT)
         ttk.Button(top, text="Вывод средств", command=self.on_withdraw_funds,
                    style="Accent.TButton").pack(side=tk.RIGHT, padx=(0, 8))
+        ttk.Button(top, text="Цены лотов", command=self.on_manage_lot_prices).pack(
+            side=tk.RIGHT, padx=(0, 8))
 
         columns = ("order_id", "kind", "created", "buyer", "lot_key",
                    "account_login", "price", "status")
@@ -1704,7 +2334,9 @@ class FunPayBotApp(tk.Tk):
             f"Сегодня: продаж {stats['today_sales_count']} (сумма {stats['today_sales_revenue']:.2f}), "
             f"аренд {stats['today_rent_count']} (сумма {stats['today_rent_revenue']:.2f})  |  "
             f"Всего: продаж {stats['total_sales_count']} ({stats['total_sales_revenue']:.2f}), "
-            f"аренд {stats['total_rent_count']} ({stats['total_rent_revenue']:.2f})"
+            f"аренд {stats['total_rent_count']} ({stats['total_rent_revenue']:.2f})\n"
+            f"Прибыль: сегодня {stats['today_profit']:.2f} (закупка {stats['today_cost']:.2f}), "
+            f"всего {stats['total_profit']:.2f} (закупка {stats['total_cost']:.2f})"
         )
         if self.stats_var.get() != stats_text:
             self.stats_var.set(stats_text)
@@ -1724,6 +2356,7 @@ class FunPayBotApp(tk.Tk):
         self.s_auto_reply = tk.BooleanVar()
         self.s_auto_reply_delay = tk.StringVar()
         self.s_auto_reply_cooldown = tk.StringVar()
+        self.s_auto_reply_scenarios = tk.BooleanVar()
         self.s_work_hours = tk.BooleanVar()
         self.s_work_start = tk.StringVar()
         self.s_work_end = tk.StringVar()
@@ -1754,7 +2387,10 @@ class FunPayBotApp(tk.Tk):
         # Проверка аккаунтов
         self.s_account_check_enabled = tk.BooleanVar()
         self.s_check_interval_hours = tk.StringVar()
+        self.s_pre_delivery_check = tk.BooleanVar()
         self.s_rental_auto_change_password = tk.BooleanVar()
+        self.s_auto_replace = tk.BooleanVar()
+        self.s_auto_replace_window = tk.StringVar()
         self.s_imap_host = tk.StringVar()
         self.s_imap_port = tk.StringVar()
         self.vault_status_var = tk.StringVar(value="")
@@ -1834,6 +2470,9 @@ class FunPayBotApp(tk.Tk):
             text="Шаблон сообщения о выдаче ({login}, {password}, {steam_guard}, {email}, "
                  "{email_password}, {backup_codes}, {region}):",
         ).grid(row=0, column=0, sticky="w", pady=(0, 2))
+        ttk.Button(tab_delivery, text="Предпросмотр",
+                   command=lambda: self.on_preview_delivery(False)).grid(
+            row=0, column=1, sticky="e", padx=(8, 0))
         self.t_delivery = tk.Text(tab_delivery, height=6, width=90)
         self.t_delivery.grid(row=1, column=0, sticky="we", pady=2)
         ttk.Label(tab_delivery, text="Сообщение, если товар закончился:").grid(
@@ -1867,6 +2506,9 @@ class FunPayBotApp(tk.Tk):
             text="Шаблон выдачи аренды ({login}, {password}, {steam_guard}, {rent_until}, "
                  "{rent_duration}, {email}, {email_password}, {backup_codes}, {region}):",
         ).grid(row=2, column=0, sticky="w", pady=(6, 2))
+        ttk.Button(tab_rental, text="Предпросмотр",
+                   command=lambda: self.on_preview_delivery(True)).grid(
+            row=2, column=1, sticky="e", padx=(8, 0))
         self.t_rental_delivery = tk.Text(tab_rental, height=5, width=95)
         self.t_rental_delivery.grid(row=3, column=0, sticky="we", pady=2)
         rental_opts = ttk.Frame(tab_rental)
@@ -1906,15 +2548,22 @@ class FunPayBotApp(tk.Tk):
         ttk.Label(reply_mode_frame, text="звёзд").pack(side=tk.LEFT)
         ttk.Label(
             tab_reviews,
-            text="Текст автоответа на отзыв ({buyer}, {stars}, {order_id}, {review}, {lot_key}, "
-                 "{bonus_duration}, {rent_until}):",
+            text="Текст автоответа на отзыв о покупке ({buyer}, {stars}, {order_id}, {review}, {lot_key}, "
+                 "{thanks}, {order_kind}):",
         ).grid(row=2, column=0, sticky="w", pady=(6, 2))
-        self.t_review_reply = tk.Text(tab_reviews, height=3, width=95)
+        self.t_review_reply = tk.Text(tab_reviews, height=2, width=95)
         self.t_review_reply.grid(row=3, column=0, sticky="we", pady=2)
+        ttk.Label(
+            tab_reviews,
+            text="Текст автоответа на отзыв об аренде ({buyer}, {stars}, {order_id}, {review}, {lot_key}, "
+                 "{rent_label}, {rent_duration}, {rent_until}, {thanks}):",
+        ).grid(row=4, column=0, sticky="w", pady=(6, 2))
+        self.t_review_reply_rental = tk.Text(tab_reviews, height=2, width=95)
+        self.t_review_reply_rental.grid(row=5, column=0, sticky="we", pady=2)
         ttk.Checkbutton(tab_reviews, text="Продлевать аренду за отзыв (бонус)",
-                        variable=self.s_review_bonus_enabled).grid(row=4, column=0, sticky="w", pady=(8, 3))
+                        variable=self.s_review_bonus_enabled).grid(row=6, column=0, sticky="w", pady=(8, 3))
         bonus_frame = ttk.Frame(tab_reviews)
-        bonus_frame.grid(row=5, column=0, sticky="w", pady=2)
+        bonus_frame.grid(row=7, column=0, sticky="w", pady=2)
         ttk.Label(bonus_frame, text="Давать бонус за:").pack(side=tk.LEFT)
         ttk.Combobox(bonus_frame, textvariable=self.s_review_bonus_mode, state="readonly",
                      width=22, values=("только положительные", "все отзывы")).pack(side=tk.LEFT, padx=6)
@@ -1922,7 +2571,7 @@ class FunPayBotApp(tk.Tk):
         ttk.Entry(bonus_frame, textvariable=self.s_review_bonus_minutes, width=7).pack(side=tk.LEFT, padx=4)
 
         rules_frame = ttk.LabelFrame(tab_reviews, text="Индивидуальный бонус за отзыв по лотам", padding=6)
-        rules_frame.grid(row=6, column=0, sticky="we", pady=(6, 2))
+        rules_frame.grid(row=8, column=0, sticky="we", pady=(6, 2))
         rules_top = ttk.Frame(rules_frame)
         rules_top.pack(fill=tk.X)
         ttk.Label(rules_top, text="Лот:").pack(side=tk.LEFT)
@@ -1962,14 +2611,15 @@ class FunPayBotApp(tk.Tk):
         ttk.Label(tab_reviews,
                   text="Текст сообщения о бонусе ({buyer}, {bonus_minutes}, {bonus_duration}, "
                        "{rent_until}, {order_id}, {lot_key}, {rent_duration}):").grid(
-            row=7, column=0, sticky="w", pady=(6, 2))
+            row=9, column=0, sticky="w", pady=(6, 2))
         self.t_review_bonus_text = tk.Text(tab_reviews, height=3, width=95)
-        self.t_review_bonus_text.grid(row=8, column=0, sticky="we", pady=2)
+        self.t_review_bonus_text.grid(row=10, column=0, sticky="we", pady=2)
         ttk.Label(
             tab_reviews, foreground=theme.MUTED,
-            text="Автоответ и бонус срабатывают один раз на заказ. Бонус продлевает только активную аренду; "
-                 "если в тексте автоответа нет подстановок бонуса или срока, бот допишет фразу о продлении.",
-        ).grid(row=9, column=0, sticky="w", pady=6)
+            text="Бот сам определяет покупку или аренду: для покупки используется верхний шаблон, "
+                 "для аренды — шаблон аренды с названием/сроком. Автоответ и бонус срабатывают один раз "
+                 "на заказ; бонус продлевает только активную аренду.",
+        ).grid(row=11, column=0, sticky="w", pady=6)
         tab_reviews.columnconfigure(0, weight=1)
 
         # --- Проверка аккаунтов ---
@@ -1997,6 +2647,18 @@ class FunPayBotApp(tk.Tk):
             text="Steam Guard в карточке показывается как «да», если в аккаунте указан shared_secret "
                  "(вручную или из maFile), и как «нет», если секрета нет.",
         ).grid(row=6, column=0, columnspan=2, sticky="w", pady=4)
+        ttk.Checkbutton(
+            tab_checks,
+            text="Проверять аккаунт в Steam перед выдачей (медленнее, но не выдаст нерабочий)",
+            variable=self.s_pre_delivery_check,
+        ).grid(row=7, column=0, columnspan=2, sticky="w", pady=4)
+        ttk.Checkbutton(
+            tab_checks,
+            text="Автоматически заменять проблемный аккаунт при жалобе покупателя",
+            variable=self.s_auto_replace,
+        ).grid(row=8, column=0, columnspan=2, sticky="w", pady=4)
+        add_entry(tab_checks, 9, "Окно автозамены после покупки, часов (0 = без ограничения):",
+                  self.s_auto_replace_window, width=8)
 
         # --- Автоответы ---
         ttk.Checkbutton(tab_replies, text="Автоответ на сообщения включён",
@@ -2034,6 +2696,11 @@ class FunPayBotApp(tk.Tk):
             row=8, column=0, sticky="w", pady=(6, 2))
         self.t_night_reply = tk.Text(tab_replies, height=2, width=90)
         self.t_night_reply.grid(row=9, column=0, sticky="we", pady=2)
+        ttk.Checkbutton(
+            tab_replies,
+            text="Встроенные сценарии для типовых вопросов (код не приходит, продление, возврат)",
+            variable=self.s_auto_reply_scenarios,
+        ).grid(row=10, column=0, sticky="w", pady=3)
         tab_replies.columnconfigure(0, weight=1)
 
         # --- Уведомления ---
@@ -2403,12 +3070,16 @@ class FunPayBotApp(tk.Tk):
         self.s_review_min_stars.set(str(s.get("review_positive_min_stars")))
         self.s_account_check_enabled.set(bool(s.get("account_check_enabled")))
         self.s_check_interval_hours.set(str(s.get("account_check_interval_hours")))
+        self.s_pre_delivery_check.set(bool(s.get("pre_delivery_check")))
         self.s_rental_auto_change_password.set(bool(s.get("rental_auto_change_password")))
+        self.s_auto_replace.set(bool(s.get("auto_replace_enabled")))
+        self.s_auto_replace_window.set(str(s.get("auto_replace_window_hours")))
         self.s_imap_host.set(s.get("imap_host") or "")
         self.s_imap_port.set(str(s.get("imap_port") or 993))
         self.s_auto_reply.set(bool(s.get("auto_reply")))
         self.s_auto_reply_delay.set(str(s.get("auto_reply_delay")))
         self.s_auto_reply_cooldown.set(str(s.get("auto_reply_cooldown_minutes")))
+        self.s_auto_reply_scenarios.set(bool(s.get("auto_reply_scenarios")))
         self.s_work_hours.set(bool(s.get("work_hours_enabled")))
         self.s_work_start.set(s.get("work_hours_start") or "09:00")
         self.s_work_end.set(s.get("work_hours_end") or "23:00")
@@ -2443,6 +3114,7 @@ class FunPayBotApp(tk.Tk):
                             (self.t_rental_extended, "rental_extended_text"),
                             (self.t_rental_busy, "rental_busy_text"),
                             (self.t_review_reply, "review_reply_text"),
+                            (self.t_review_reply_rental, "review_reply_rental_text"),
                             (self.t_review_bonus_text, "review_bonus_text")):
             self._set_text(widget, s.get(key))
         self._refresh_bonus_rules_tree()
@@ -2602,6 +3274,7 @@ class FunPayBotApp(tk.Tk):
             review_bonus_minutes = self._parse_int_var(self.s_review_bonus_minutes, "Бонус за отзыв")
             review_min_stars = self._parse_int_var(self.s_review_min_stars, "Порог положительного отзыва")
             check_hours = self._parse_int_var(self.s_check_interval_hours, "Интервал проверки аккаунтов")
+            auto_replace_window = self._parse_int_var(self.s_auto_replace_window, "Окно автозамены")
             imap_port = self._parse_int_var(self.s_imap_port, "Порт IMAP")
             post_delay = self._parse_int_var(self.s_post_delivery_delay,
                                              "Задержка сообщения после выдачи")
@@ -2624,6 +3297,8 @@ class FunPayBotApp(tk.Tk):
                 raise ValueError("Порог положительного отзыва должен быть от 1 до 5 звёзд.")
             if not 1 <= check_hours <= 10000:
                 raise ValueError("Интервал проверки аккаунтов должен быть от 1 часа.")
+            if auto_replace_window < 0:
+                raise ValueError("Окно автозамены не может быть отрицательным.")
             if not 1 <= imap_port <= 65535:
                 raise ValueError("Порт IMAP должен быть от 1 до 65535.")
             if post_delay < 0:
@@ -2698,6 +3373,7 @@ class FunPayBotApp(tk.Tk):
             "rental_extended_text": self._get_text(self.t_rental_extended).strip(),
             "review_reply_enabled": bool(self.s_review_reply_enabled.get()),
             "review_reply_text": self._get_text(self.t_review_reply).strip(),
+            "review_reply_rental_text": self._get_text(self.t_review_reply_rental).strip(),
             "review_reply_rating_mode": self._label_mode(self.s_review_reply_mode.get()),
             "review_bonus_enabled": bool(self.s_review_bonus_enabled.get()),
             "review_bonus_minutes": review_bonus_minutes,
@@ -2707,7 +3383,10 @@ class FunPayBotApp(tk.Tk):
             "review_bonus_text": self._get_text(self.t_review_bonus_text).strip(),
             "account_check_enabled": bool(self.s_account_check_enabled.get()),
             "account_check_interval_hours": check_hours,
+            "pre_delivery_check": bool(self.s_pre_delivery_check.get()),
             "rental_auto_change_password": bool(self.s_rental_auto_change_password.get()),
+            "auto_replace_enabled": bool(self.s_auto_replace.get()),
+            "auto_replace_window_hours": auto_replace_window,
             "imap_host": self.s_imap_host.get().strip(),
             "imap_port": imap_port,
             "auto_reply": bool(self.s_auto_reply.get()),
@@ -2715,6 +3394,7 @@ class FunPayBotApp(tk.Tk):
             "auto_reply_rules": self._get_text(self.t_auto_reply_rules).strip(),
             "auto_reply_delay": reply_delay,
             "auto_reply_cooldown_minutes": cooldown,
+            "auto_reply_scenarios": bool(self.s_auto_reply_scenarios.get()),
             "work_hours_enabled": bool(self.s_work_hours.get()),
             "work_hours_start": work_start,
             "work_hours_end": work_end,

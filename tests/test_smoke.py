@@ -20,7 +20,7 @@ class SmokeTests(unittest.TestCase):
         self.assertTrue(hasattr(settings, "Settings"))
         self.assertTrue(hasattr(storage, "AccountStorage"))
         self.assertTrue(hasattr(secrets, "protect"))
-        self.assertEqual(version.APP_VERSION, "1.5 beta")
+        self.assertEqual(version.APP_VERSION, "1.6 beta")
         self.assertEqual(os.path.abspath(app.BASE_DIR), os.path.abspath(BASE))
 
     def test_backup_rotation_keeps_newest_per_type(self):
@@ -75,7 +75,14 @@ class SmokeTests(unittest.TestCase):
 
             window = app.FunPayBotApp()
             window.update()
-            self.assertIn("1.5 beta", window.title())
+            self.assertIn("1.6 beta", window.title())
+            self.assertTrue(hasattr(window, "accounts_paned"))
+            self.assertEqual(str(window.accounts_paned.cget("orient")), "vertical")
+            self.assertEqual(len(window.accounts_paned.panes()), 2)
+            sash = window.accounts_paned.sashpos(0)
+            window.accounts_paned.sashpos(0, sash + 25)
+            window.update_idletasks()
+            self.assertGreater(window.accounts_paned.sashpos(0), sash)
             tabs = [window.notebook.tab(t, "text") for t in window.notebook.tabs()]
             self.assertEqual(tabs, ["Аккаунты", "Аренды", "Заказы и статистика",
                                     "Настройки", "Журнал"])
@@ -109,6 +116,7 @@ class SmokeTests(unittest.TestCase):
             window.v_password.set("gui_pass")
             window.v_email.set("mail@example.com")
             window.v_region.set("RU")
+            window.v_cost.set("35")
             window.on_add_account()
             self.assertEqual(len(window.tree.get_children()), 1)
             self.assertIn("свободно 1", window.stock_var.get())
@@ -117,6 +125,18 @@ class SmokeTests(unittest.TestCase):
             window._update_account_card()
             self.assertEqual(window.card_vars["sg"].get(), "нет")
             self.assertIn("gui_login", window.card_vars["login"].get())
+            self.assertEqual(window.card_vars["cost"].get(), "35.00")
+            self.assertEqual(window.storage.get_account(1)["purchase_cost"], 35.0)
+            self.assertTrue(window.on_copy_account_field("login"))
+            self.assertEqual(window.clipboard_get(), "gui_login")
+            self.assertTrue(window.tree.bind("<Control-c>"))
+            self.assertTrue(window.tree.bind("<Button-3>"))
+            self.assertTrue(window.tree.bind("<Double-1>"))
+            window.on_preview_delivery(False)
+            window.update_idletasks()
+            for child in list(window.winfo_children()):
+                if isinstance(child, tk.Toplevel):
+                    child.destroy()
 
             # Настройки: сохранение не прячет вкладку за заглушкой «Изменение размера…»
             window.notebook.select(window.tab_settings)
@@ -155,6 +175,8 @@ class SmokeTests(unittest.TestCase):
             window.s_review_reply_mode.set("все отзывы")
             window.t_review_reply.delete("1.0", "end")
             window.t_review_reply.insert("1.0", "Спасибо за отзыв, {buyer}!")
+            window.t_review_reply_rental.delete("1.0", "end")
+            window.t_review_reply_rental.insert("1.0", "Спасибо за аренду, {rent_label}!")
             window.s_review_bonus_mode.set("только положительные")
             window.s_review_bonus_minutes.set("90")
             window._refresh_bonus_lot_choices()
@@ -167,6 +189,9 @@ class SmokeTests(unittest.TestCase):
             self.assertEqual(window._collect_bonus_rules_text(), "42 | 2h")
             window.s_review_min_stars.set("5")
             window.s_check_interval_hours.set("4")
+            window.s_pre_delivery_check.set(True)
+            window.s_auto_replace.set(False)
+            window.s_auto_reply_scenarios.set(False)
             window.s_autostart.set(False)
             lolka_url = "https://lolka.app/api/webhooks/123/test-token"
             window.s_lolka_enabled.set(True)
@@ -192,6 +217,9 @@ class SmokeTests(unittest.TestCase):
             self.assertEqual(saved.get("rental_plans"), "42 | 1h | Аренда 1 час")
             self.assertEqual(saved.get("rental_reminder_1_minutes"), 30)
             self.assertTrue(saved.get("review_reply_enabled"))
+            self.assertEqual(saved.get("review_reply_text"), "Спасибо за отзыв, {buyer}!")
+            self.assertEqual(saved.get("review_reply_rental_text"),
+                             "Спасибо за аренду, {rent_label}!")
             self.assertEqual(saved.get("review_reply_rating_mode"), "all")
             self.assertEqual(saved.get("review_bonus_minutes"), 90)
             self.assertEqual(saved.get("review_bonus_rules"), "42 | 2h")
@@ -201,6 +229,9 @@ class SmokeTests(unittest.TestCase):
             self.assertEqual(saved.get("github_repo"), "Zukzer/FunPay-1.2-beta-Windows")
             self.assertIsNotNone(window.btn_update)
             self.assertEqual(saved.get("account_check_interval_hours"), 4)
+            self.assertTrue(saved.get("pre_delivery_check"))
+            self.assertFalse(saved.get("auto_replace_enabled"))
+            self.assertFalse(saved.get("auto_reply_scenarios"))
             window._refresh_accounts()
             window._refresh_orders()
             window._refresh_rentals()

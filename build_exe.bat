@@ -1,6 +1,6 @@
 @echo off
 cd /d "%~dp0"
-title FunPay 1.5 beta - build exe
+title FunPay 1.6 beta - build exe
 
 where python >nul 2>nul
 if errorlevel 1 (

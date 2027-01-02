@@ -711,6 +711,7 @@ class EngineRentalTests(unittest.TestCase):
         self.settings.data.update({
             "review_reply_enabled": True,
             "review_reply_text": "Спасибо, {buyer}! Оценка: {stars}",
+            "review_reply_rental_text": "Спасибо, {buyer}! Оценка: {stars}",
             "review_reply_rating_mode": "positive",
             "review_bonus_enabled": True,
             "review_bonus_minutes": 60,
@@ -783,6 +784,7 @@ class EngineRentalTests(unittest.TestCase):
             ),
             "review_reply_enabled": True,
             "review_reply_text": "Спасибо за отзыв! Лот {lot_key} ({rent_duration}), бонус {bonus_duration}, до {rent_until}.",
+            "review_reply_rental_text": "Спасибо за отзыв! Лот {lot_key} ({rent_duration}), бонус {bonus_duration}, до {rent_until}.",
             "review_reply_rating_mode": "all",
             "review_bonus_enabled": True,
             "review_bonus_minutes": 30,
@@ -859,6 +861,128 @@ class EngineRentalTests(unittest.TestCase):
             text="Отзыв к заказу #R9", chat_id=777, msg_type=SimpleNamespace(name="NEW_FEEDBACK")))
         self.assertIsNone(self.storage.get_review_log("R9")["bonus_given_at"])
         self.assertIn("аренда уже завершена", self.log.texts())
+
+    def test_pre_delivery_check_skips_bad_account(self):
+        self.settings.data["pre_delivery_check"] = True
+        bad_id = self.storage.add("900", "bad_login", "p1")
+        good_id = self.storage.add("900", "good_login", "p2")
+        self.checker.results = [
+            {"ok": False, "message": "Неверный пароль", "steam_guard": True,
+             "new_password": None, "password_changed": False, "retryable": False},
+            {"ok": True, "message": "Вход выполнен", "steam_guard": True,
+             "new_password": None, "password_changed": False, "retryable": False},
+        ]
+        self.engine._handle_new_order(self.acc, self._order("S1", description="лот 900"))
+        self.assertEqual(self.storage.get_account(bad_id)["status"], STATUS_PROBLEM)
+        self.assertEqual(self.storage.get_account(good_id)["status"], STATUS_SOLD)
+        order = self.storage.get_order("S1")
+        self.assertEqual(order["account_login"], "good_login")
+        self.assertIn("good_login", self.acc.sent[-1][1])
+        self.assertEqual(self.checker.calls, [(bad_id, False), (good_id, False)])
+
+    def test_auto_replace_on_buyer_complaint_and_refund_request(self):
+        self.settings.data["auto_replace_enabled"] = True
+        self.storage.add("900", "old_login", "p1")
+        self.storage.add("900", "new_login", "p2")
+        self.engine._handle_new_order(
+            self.acc, self._order("S2", description="лот 900", buyer="Buyer", chat_id=999))
+        self.assertEqual(self.storage.get_order("S2")["account_login"], "old_login")
+        self.engine._handle_new_message(self.acc, self._msg(
+            text="не заходит, пароль не подходит", author="Buyer", chat_id=999))
+        order = self.storage.get_order("S2")
+        self.assertEqual(order["account_login"], "new_login")
+        self.assertEqual(order["replacement_count"], 1)
+        self.assertEqual(self.storage.get_account(1)["status"], STATUS_PROBLEM)
+        self.assertEqual(self.storage.get_account(2)["status"], STATUS_SOLD)
+        self.assertIn("new_login", self.acc.sent[-1][1])
+        self.engine._handle_new_message(self.acc, self._msg(
+            text="хочу оформить возврат", author="Buyer", chat_id=999))
+        self.assertIn("запрос на возврат", self.acc.sent[-1][1].lower())
+        self.assertIn("Заявка на возврат", self.log.texts())
+
+    def test_auto_replace_respects_time_window(self):
+        self.settings.data["auto_replace_enabled"] = True
+        self.settings.data["auto_replace_window_hours"] = 24
+        old_id = self.storage.add("900", "old_login", "p1")
+        new_id = self.storage.add("900", "new_login", "p2")
+        self.storage.upsert_order(
+            "S3", status=ORDER_DELIVERED, order_kind="sale", description="лот 900",
+            buyer="Buyer", chat_id="999", lot_key="900", account_id=old_id,
+            account_login="old_login", price=100.0,
+            created_at=time.time() - 48 * 3600,
+        )
+        self.engine._handle_new_message(self.acc, self._msg(
+            text="не заходит, пароль не подходит", author="Buyer", chat_id=999))
+        order = self.storage.get_order("S3")
+        self.assertEqual(order["account_login"], "old_login")
+        self.assertEqual(order["replacement_count"], 0)
+        self.assertEqual(self.storage.get_account(old_id)["status"], STATUS_FREE)
+        self.assertEqual(self.storage.get_account(new_id)["status"], STATUS_FREE)
+        self.assertIn("старше", self.log.texts())
+        self.assertIn("автозамена не выполняется", self.log.texts())
+        self.assertTrue(any("автозамена не выполнена" in text for text in self.notifier.sent))
+        self.assertIn("передал продавцу", self.acc.sent[-1][1].lower())
+
+    def test_scenario_replies_and_telegram_commands(self):
+        self.assertIn("Steam Guard", self.engine._reply_text_for_message("не приходит код"))
+        self.assertIn("продлить", self.engine._reply_text_for_message("как продлить аренду"))
+        self.assertIn("возврат", self.engine._reply_text_for_message("хочу оформить возврат"))
+        self.storage.add("500", "u1", "p1")
+        self.engine._handle_new_order(
+            self.acc, self._order("R1", buyer="Buyer", chat_id=777))
+        menu = self.engine._handle_telegram_command("/menu")
+        self.assertIsInstance(menu, dict)
+        self.assertTrue(menu["buttons"])
+        self.assertIn("R1", self.engine._handle_telegram_command("/orders"))
+        self.assertIn("прибыль", self.engine._handle_telegram_command("/profit").lower())
+        self.assertIn("R1", self.engine._handle_telegram_command("/calendar"))
+        self.assertIn("Buyer", self.engine._handle_telegram_command("/buyer Buyer"))
+        rental = self.storage.get_rental_by_order("R1")
+        old_ends = rental["ends_at"]
+        self.assertIn("продлена",
+                      self.engine._handle_telegram_command(f"/extend {rental['id']} 30"))
+        self.assertAlmostEqual(
+            self.storage.get_rental(rental["id"])["ends_at"], old_ends + 1800, delta=5)
+        self.assertIn("завершена",
+                      self.engine._handle_telegram_command(f"/finish {rental['id']}"))
+        self.assertEqual(self.storage.get_rental(rental["id"])["status"], RENTAL_RETURNED)
+
+    def test_review_reply_sale_and_rental_templates(self):
+        self.settings.data.update({
+            "rental_plans": "500 | 1h | Аренда 1 час",
+            "review_reply_enabled": True,
+            "review_reply_rating_mode": "all",
+            "review_reply_text": "Спасибо за покупку, {buyer}! {thanks}, тип: {order_kind}.",
+            "review_reply_rental_text": (
+                "Спасибо за аренду! {rent_label}, срок {rent_duration} "
+                "{thanks}, {buyer}!"
+            ),
+            "review_bonus_enabled": False,
+        })
+        # Покупка: используется шаблон покупки, срок аренды пустой.
+        self.storage.upsert_order("SALE1", status=ORDER_DELIVERED, order_kind="sale",
+                                  buyer="Buyer", lot_key="777", price=100.0,
+                                  created_at=time.time())
+        self.acc.reviews["SALE1"] = SimpleNamespace(stars=5, text="Отлично", reply=None)
+        self.engine._handle_new_message(self.acc, self._msg(
+            text="Отзыв к заказу #SALE1", author="Buyer", chat_id=11,
+            msg_type=SimpleNamespace(name="NEW_FEEDBACK")))
+        self.assertEqual(
+            self.acc.review_replies[-1],
+            ("SALE1", "Спасибо за покупку, Buyer! Спасибо за покупку, тип: покупка."),
+        )
+
+        # Аренда: используется шаблон аренды с названием и сроком.
+        self.storage.add("500", "u1", "p1")
+        self.engine._handle_new_order(self.acc, self._order("R1", buyer="Buyer", chat_id=777))
+        self.acc.reviews["R1"] = SimpleNamespace(stars=5, text="Отлично", reply=None)
+        self.engine._handle_new_message(self.acc, self._msg(
+            text="Отзыв к заказу #R1", chat_id=777,
+            msg_type=SimpleNamespace(name="NEW_FEEDBACK")))
+        self.assertEqual(
+            self.acc.review_replies[-1],
+            ("R1", "Спасибо за аренду! Аренда 1 час, срок 1 ч. Спасибо за аренду, Buyer!"),
+        )
 
     def test_periodic_checks_and_stop_after_failure(self):
         id1 = self.storage.add("1", "u1", "p1")

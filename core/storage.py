@@ -48,6 +48,7 @@ _ACCOUNT_EXTRA_COLUMNS = {
     "last_check_at": "REAL",
     "last_check_ok": "INTEGER",
     "last_check_message": "TEXT DEFAULT ''",
+    "purchase_cost": "REAL DEFAULT 0",
     "updated_at": "REAL",
 }
 
@@ -57,17 +58,18 @@ _SENSITIVE_ACCOUNT_FIELDS = (
 
 _ACCOUNT_EDITABLE_FIELDS = (
     "lot_key", "login", "password", "steam_guard", "email", "email_password",
-    "backup_codes", "region", "note", "identity_secret",
+    "backup_codes", "region", "note", "identity_secret", "purchase_cost",
 )
 
 _ORDER_FIELDS = ("chat_id", "buyer", "lot_key", "description", "price",
                  "account_id", "account_login", "status", "created_at",
                  "updated_at", "followup_due", "followup_sent",
-                 "order_kind", "rental_id")
+                 "order_kind", "rental_id", "replacement_count")
 
 _ORDER_EXTRA_COLUMNS = {
     "order_kind": "TEXT DEFAULT 'sale'",
     "rental_id": "INTEGER",
+    "replacement_count": "INTEGER DEFAULT 0",
 }
 
 
@@ -141,7 +143,8 @@ class AccountStorage:
                     followup_due REAL,
                     followup_sent INTEGER DEFAULT 0,
                     order_kind TEXT DEFAULT 'sale',
-                    rental_id INTEGER
+                    rental_id INTEGER,
+                    replacement_count INTEGER DEFAULT 0
                 )
                 """
             )
@@ -291,36 +294,56 @@ class AccountStorage:
         return (cells[0].strip(), cells[1], cells[2].strip(), cells[3].strip(),
                 cells[4], cells[5], cells[6].strip())
 
+    @staticmethod
+    def _normalize_row_with_cost(row):
+        """Нормализует запись (7 или 8 полей) и отдельно возвращает purchase_cost."""
+        if not isinstance(row, (list, tuple)):
+            return AccountStorage._normalize_row(row), 0.0
+        cells = list(row)
+        base = AccountStorage._normalize_row(cells[:7] if len(cells) >= 7 else cells)
+        raw_cost = cells[7] if len(cells) > 7 else ""
+        try:
+            cost = max(0.0, float(str(raw_cost).replace(",", ".").strip() or 0))
+        except (TypeError, ValueError):
+            cost = 0.0
+        return base, cost
+
     # ---------- Аккаунты ----------
     _ACCOUNT_INSERT_SQL = (
         "INSERT INTO accounts (lot_key, login, password, steam_guard, note, status, created_at,"
-        " email, email_password, backup_codes, region, identity_secret, updated_at)"
-        " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+        " email, email_password, backup_codes, region, identity_secret, purchase_cost, updated_at)"
+        " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
     )
 
     def _account_insert_params(self, lot_key: str, login: str, password: str,
                                steam_guard: str, note: str, email: str,
                                email_password: str, backup_codes: str, region: str,
-                               identity_secret: str = "", now: float | None = None):
+                               identity_secret: str = "", purchase_cost=0.0,
+                               now: float | None = None):
         encrypted = self._encrypt_fields({
             "password": password, "steam_guard": (steam_guard or "").strip(),
             "email_password": email_password, "backup_codes": backup_codes,
             "identity_secret": (identity_secret or "").strip(),
         })
         now = time.time() if now is None else now
+        try:
+            cost = max(0.0, float(str(purchase_cost or 0).replace(",", ".")))
+        except (TypeError, ValueError):
+            cost = 0.0
         return (lot_key.strip(), login.strip(), encrypted["password"],
                 encrypted["steam_guard"], note or "", STATUS_FREE, now,
                 (email or "").strip(), encrypted["email_password"],
                 encrypted["backup_codes"], (region or "").strip(),
-                encrypted["identity_secret"], now)
+                encrypted["identity_secret"], cost, now)
 
     def add(self, lot_key: str, login: str, password: str,
             steam_guard: str = "", note: str = "", email: str = "",
             email_password: str = "", backup_codes: str = "", region: str = "",
-            identity_secret: str = "") -> int:
+            identity_secret: str = "", purchase_cost=0.0) -> int:
         params = self._account_insert_params(
             lot_key, login, password, steam_guard, note, email,
-            email_password, backup_codes, region, identity_secret)
+            email_password, backup_codes, region, identity_secret,
+            purchase_cost=purchase_cost)
         with self._lock:
             cur = self._conn.execute(self._ACCOUNT_INSERT_SQL, params)
             self._conn.commit()
@@ -331,12 +354,14 @@ class AccountStorage:
         prepared = []
         now = time.time()
         for row in rows:
-            login, password, secret, email, email_password, backup_codes, region = self._normalize_row(row)
+            (login, password, secret, email, email_password, backup_codes, region), purchase_cost = \
+                self._normalize_row_with_cost(row)
             if not login or not password:
                 continue
             prepared.append(self._account_insert_params(
                 lot_key, login, password, secret, note, email,
-                email_password, backup_codes, region, now=now))
+                email_password, backup_codes, region,
+                purchase_cost=purchase_cost, now=now))
         if not prepared:
             return 0
         with self._lock:
@@ -361,7 +386,8 @@ class AccountStorage:
             }
             prepared = []
             for row in rows:
-                login, password, secret, email, email_password, backup_codes, region = self._normalize_row(row)
+                (login, password, secret, email, email_password, backup_codes, region), purchase_cost = \
+                    self._normalize_row_with_cost(row)
                 if not login or not password:
                     skipped += 1
                     continue
@@ -371,7 +397,8 @@ class AccountStorage:
                     continue
                 prepared.append(self._account_insert_params(
                     lot_key, login, password, secret, note, email,
-                    email_password, backup_codes, region, now=now))
+                    email_password, backup_codes, region,
+                    purchase_cost=purchase_cost, now=now))
                 existing.add(key)
             if prepared:
                 try:
@@ -390,6 +417,76 @@ class AccountStorage:
                 (lot_key.strip(), login.strip()),
             ).fetchone()
         return row is not None
+
+    def duplicate_login_groups(self) -> list[dict]:
+        """Группы аккаунтов с одинаковым логином (без учёта регистра) по всем лотам."""
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT id, lot_key, login, status FROM accounts ORDER BY id"
+            ).fetchall()
+        groups = {}
+        for row in rows:
+            key = str(row["login"] or "").strip().casefold()
+            if not key:
+                continue
+            groups.setdefault(key, []).append({
+                "id": int(row["id"]),
+                "lot_key": str(row["lot_key"] or ""),
+                "login": str(row["login"] or ""),
+                "status": str(row["status"] or ""),
+            })
+        result = []
+        for items in groups.values():
+            if len(items) > 1:
+                result.append({"login": items[0]["login"], "items": items})
+        result.sort(key=lambda group: group["login"].casefold())
+        return result
+
+    def latest_order_for_chat(self, chat_id, buyer: str = "",
+                              sale_only: bool = False) -> dict | None:
+        """Последний выданный заказ по чату покупателя (для жалоб и замен)."""
+        chat_key = str(chat_id or "").strip()
+        buyer_key = str(buyer or "").strip()
+        query = ("SELECT * FROM orders WHERE status = ?"
+                 " AND COALESCE(order_kind, 'sale') != 'rent'" if sale_only else
+                 "SELECT * FROM orders WHERE status = ?")
+        params = [ORDER_DELIVERED]
+        filters = []
+        if chat_key:
+            filters.append("chat_id = ?")
+            params.append(chat_key)
+        if buyer_key:
+            filters.append("lower(buyer) = lower(?)")
+            params.append(buyer_key)
+        if filters:
+            query += " AND (" + " OR ".join(filters) + ")"
+        else:
+            return None
+        query += " ORDER BY updated_at DESC, id DESC LIMIT 1"
+        with self._lock:
+            row = self._conn.execute(query, params).fetchone()
+        return dict(row) if row is not None else None
+
+    def buyer_history(self, buyer: str) -> dict:
+        """Краткая история заказов покупателя: всего, выдано, возвратов."""
+        name = str(buyer or "").strip()
+        if not name:
+            return {"total": 0, "delivered": 0, "refunds": 0, "errors": 0}
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT COUNT(*) AS total,"
+                " COALESCE(SUM(CASE WHEN status = ? THEN 1 ELSE 0 END), 0) AS delivered,"
+                " COALESCE(SUM(CASE WHEN status = ? THEN 1 ELSE 0 END), 0) AS refunds,"
+                " COALESCE(SUM(CASE WHEN status IN (?, ?) THEN 1 ELSE 0 END), 0) AS errors"
+                " FROM orders WHERE lower(buyer) = lower(?)",
+                (ORDER_DELIVERED, ORDER_REFUNDED, ORDER_SOLD_OUT, ORDER_ERROR, name),
+            ).fetchone()
+        return {
+            "total": int(row["total"] or 0),
+            "delivered": int(row["delivered"] or 0),
+            "refunds": int(row["refunds"] or 0),
+            "errors": int(row["errors"] or 0),
+        }
 
     def get_account(self, account_id: int) -> dict | None:
         with self._lock:
@@ -440,7 +537,7 @@ class AccountStorage:
         with self._lock:
             rows = self._conn.execute(
                 "SELECT id, lot_key, login, email, steam_guard, note, status, region,"
-                " last_check_at, last_check_ok, last_check_message"
+                " purchase_cost, last_check_at, last_check_ok, last_check_message"
                 " FROM accounts ORDER BY id").fetchall()
         q = str(query or "").strip().lower()
         status_filter = str(status or "").strip().lower()
@@ -716,15 +813,40 @@ class AccountStorage:
                 "SELECT COUNT(*) AS c, COALESCE(SUM(price), 0) AS s FROM orders"
                 " WHERE status = ? AND order_kind = 'rent'", (ORDER_DELIVERED,),
             ).fetchone()
+            today_cost_row = self._conn.execute(
+                "SELECT COALESCE(SUM(a.purchase_cost), 0) AS c FROM orders o"
+                " LEFT JOIN accounts a ON a.id = o.account_id"
+                " WHERE o.status = ? AND o.created_at >= ?"
+                " AND COALESCE(o.order_kind, 'sale') != 'rent'",
+                (ORDER_DELIVERED, today_start),
+            ).fetchone()
+            total_cost_row = self._conn.execute(
+                "SELECT COALESCE(SUM(a.purchase_cost), 0) AS c FROM orders o"
+                " LEFT JOIN accounts a ON a.id = o.account_id"
+                " WHERE o.status = ? AND COALESCE(o.order_kind, 'sale') != 'rent'",
+                (ORDER_DELIVERED,),
+            ).fetchone()
             by_lot_rows = self._conn.execute(
-                "SELECT lot_key, COUNT(*) AS c, COALESCE(SUM(price), 0) AS s FROM orders"
-                " WHERE status = ? GROUP BY lot_key ORDER BY c DESC", (ORDER_DELIVERED,),
+                "SELECT o.lot_key AS lot_key, COUNT(*) AS c, COALESCE(SUM(o.price), 0) AS s,"
+                " COALESCE(SUM(CASE WHEN COALESCE(o.order_kind, 'sale') != 'rent'"
+                " THEN a.purchase_cost ELSE 0 END), 0) AS cost"
+                " FROM orders o LEFT JOIN accounts a ON a.id = o.account_id"
+                " WHERE o.status = ? GROUP BY o.lot_key ORDER BY c DESC", (ORDER_DELIVERED,),
             ).fetchall()
+        today_cost = float(today_cost_row["c"] or 0)
+        total_cost = float(total_cost_row["c"] or 0)
+        total_revenue = float(total["s"] or 0)
+        today_revenue = float(today["s"] or 0)
         return {
             "today_count": int(today["c"]),
-            "today_revenue": float(today["s"] or 0),
+            "today_revenue": today_revenue,
             "total_count": int(total["c"]),
-            "total_revenue": float(total["s"] or 0),
+            "total_revenue": total_revenue,
+            "today_cost": today_cost,
+            "total_cost": total_cost,
+            "today_profit": today_revenue - today_cost,
+            "total_profit": total_revenue - total_cost,
+            "sales_profit": float(total_sale["s"] or 0) - total_cost,
             "today_sales_count": int(today_sale["c"]),
             "today_sales_revenue": float(today_sale["s"] or 0),
             "today_rent_count": int(today_rent["c"]),
@@ -733,8 +855,11 @@ class AccountStorage:
             "total_sales_revenue": float(total_sale["s"] or 0),
             "total_rent_count": int(total_rent["c"]),
             "total_rent_revenue": float(total_rent["s"] or 0),
-            "by_lot": [{"lot_key": r["lot_key"], "count": int(r["c"]),
-                        "revenue": float(r["s"] or 0)} for r in by_lot_rows],
+            "by_lot": [{
+                "lot_key": r["lot_key"], "count": int(r["c"]),
+                "revenue": float(r["s"] or 0), "cost": float(r["cost"] or 0),
+                "profit": float(r["s"] or 0) - float(r["cost"] or 0),
+            } for r in by_lot_rows],
         }
 
     # ---------- Аренды ----------

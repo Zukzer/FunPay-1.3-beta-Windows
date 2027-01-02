@@ -40,7 +40,7 @@ class TelegramNotifier:
             and str(self.settings.get("telegram_chat_id") or "").strip()
         )
 
-    def send(self, text: str, sync: bool = False) -> bool:
+    def send(self, text: str, sync: bool = False, reply_markup=None) -> bool:
         if not self.enabled() or not text:
             return False
         if self.transport is not None:
@@ -51,10 +51,42 @@ class TelegramNotifier:
                 self.log.error(f"Telegram: ошибка отправки: {exc}")
                 return False
         if sync:
-            return self._send_sync(str(text))
+            return self._send_sync(str(text), reply_markup=reply_markup)
         self._ensure_worker()
-        self._send_queue.put(str(text))
+        self._send_queue.put((str(text), reply_markup))
         return True
+
+    @staticmethod
+    def build_inline_keyboard(buttons):
+        """Строит inline-клавиатуру из строк кнопок [(текст, callback_data), ...]."""
+        rows = []
+        for row in buttons or []:
+            if isinstance(row, tuple) and len(row) == 2 and isinstance(row[0], str):
+                row = [row]
+            row_buttons = []
+            for item in row or []:
+                if isinstance(item, dict):
+                    label = item.get("text") or item.get("label") or ""
+                    data = item.get("callback_data") or item.get("data") or ""
+                else:
+                    try:
+                        label, data = item
+                    except Exception:  # noqa: BLE001
+                        continue
+                if str(label).strip() and str(data).strip():
+                    row_buttons.append({
+                        "text": str(label),
+                        "callback_data": str(data)[:64],
+                    })
+            if row_buttons:
+                rows.append(row_buttons)
+        return {"inline_keyboard": rows} if rows else None
+
+    def send_buttons(self, text: str, buttons, sync: bool = False) -> bool:
+        keyboard = self.build_inline_keyboard(buttons)
+        if not keyboard:
+            return self.send(text, sync=sync)
+        return self.send(text, sync=sync, reply_markup=keyboard)
 
     def _ensure_worker(self):
         with self._worker_lock:
@@ -65,7 +97,11 @@ class TelegramNotifier:
 
     def _send_worker(self):
         while True:
-            text = self._send_queue.get()
+            item = self._send_queue.get()
+            if isinstance(item, tuple):
+                text, reply_markup = item
+            else:
+                text, reply_markup = item, None
             for attempt in range(4):
                 if attempt:
                     time.sleep(min(20, 2 ** attempt))
@@ -74,7 +110,7 @@ class TelegramNotifier:
                     if wait > 0:
                         time.sleep(wait)
                     self._last_send_ts = time.time()
-                if self._send_sync(text):
+                if self._send_sync(text, reply_markup=reply_markup):
                     break
                 self.log.warn(f"Telegram: повтор отправки {attempt + 1}/4")
 
@@ -87,12 +123,15 @@ class TelegramNotifier:
             raw = response.read().decode("utf-8", errors="replace")
         return json.loads(raw)
 
-    def _send_sync(self, text: str) -> bool:
+    def _send_sync(self, text: str, reply_markup=None) -> bool:
         try:
-            response = self._request("sendMessage", {
+            payload = {
                 "chat_id": str(self.settings.get("telegram_chat_id")).strip(),
                 "text": text[:4000],
-            })
+            }
+            if reply_markup:
+                payload["reply_markup"] = json.dumps(reply_markup, ensure_ascii=False)
+            response = self._request("sendMessage", payload)
             if not response.get("ok"):
                 self.log.error(f"Telegram: {response.get('description', 'ошибка отправки')}")
                 return False
@@ -102,7 +141,7 @@ class TelegramNotifier:
             return False
 
     def poll_commands(self, handler):
-        """Забирает новые сообщения-команды от владельца и отвечает через handler(text)."""
+        """Забирает команды и нажатия кнопок владельца, отвечает через handler(text)."""
         if not self.enabled() or self.transport is not None:
             return
         with self._poll_lock:
@@ -110,7 +149,7 @@ class TelegramNotifier:
                 response = self._request("getUpdates", {
                     "offset": str(self._offset),
                     "timeout": "0",
-                    "allowed_updates": json.dumps(["message"]),
+                    "allowed_updates": json.dumps(["message", "callback_query"]),
                 })
             except Exception as exc:  # noqa: BLE001
                 self.log.error(f"Telegram: ошибка получения команд: {exc}")
@@ -123,18 +162,41 @@ class TelegramNotifier:
                     self._offset = max(self._offset, int(update.get("update_id", 0)) + 1)
                 except Exception:  # noqa: BLE001
                     pass
-                message = update.get("message") or {}
-                chat = message.get("chat") or {}
-                if str(chat.get("id", "")) != owner_chat:
-                    continue
-                text = (message.get("text") or "").strip()
-                if not text.startswith("/"):
+                message = update.get("message")
+                callback = update.get("callback_query")
+                if message:
+                    chat = message.get("chat") or {}
+                    if str(chat.get("id", "")) != owner_chat:
+                        continue
+                    text = (message.get("text") or "").strip()
+                    if not text.startswith("/"):
+                        continue
+                elif callback:
+                    cb_message = callback.get("message") or {}
+                    chat = cb_message.get("chat") or {}
+                    if str(chat.get("id", "")) != owner_chat:
+                        continue
+                    text = (callback.get("data") or "").strip()
+                    if not text:
+                        continue
+                    try:
+                        self._request("answerCallbackQuery", {
+                            "callback_query_id": str(callback.get("id") or "")})
+                    except Exception:  # noqa: BLE001
+                        pass
+                else:
                     continue
                 try:
                     reply = handler(text)
                 except Exception as exc:  # noqa: BLE001
                     reply = f"Ошибка выполнения команды: {exc}"
-                if reply:
+                if isinstance(reply, dict):
+                    reply_text = str(reply.get("text") or "")
+                    if reply.get("buttons"):
+                        self.send_buttons(reply_text, reply.get("buttons"), sync=True)
+                    elif reply_text:
+                        self.send(reply_text, sync=True)
+                elif reply:
                     self.send(reply, sync=True)
 
 
@@ -280,6 +342,17 @@ class MultiNotifier:
             try:
                 if notifier.send(text, sync=sync):
                     sent = True
+            except Exception:  # noqa: BLE001
+                continue
+        return sent
+
+    def send_buttons(self, text: str, buttons, sync: bool = False) -> bool:
+        sent = False
+        for notifier in self.notifiers:
+            try:
+                method = getattr(notifier, "send_buttons", None)
+                ok = method(text, buttons, sync=sync) if callable(method) else notifier.send(text, sync=sync)
+                sent = sent or bool(ok)
             except Exception:  # noqa: BLE001
                 continue
         return sent

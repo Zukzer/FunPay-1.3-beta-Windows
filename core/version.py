@@ -2,5 +2,5 @@
 """Название и версия приложения."""
 
 APP_NAME = "FunPay"
-APP_VERSION = "1.5 beta"
+APP_VERSION = "1.6 beta"
 APP_TITLE = f"{APP_NAME} {APP_VERSION}"

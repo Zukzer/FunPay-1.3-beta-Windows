@@ -19,10 +19,21 @@ from .settings import Settings
 from .steamguard import generate_steam_guard_code
 from .notifications import TelegramNotifier, LolkaNotifier
 from .importer import (
-    parse_text_records, parse_csv_records_with_lot, parse_xlsx_records, read_text_file,
+    parse_text_records, parse_csv_records_with_lot, parse_csv_records_with_lot_cost,
+    parse_xlsx_records, read_text_file,
 )
 from .version import APP_VERSION
 from .account_checker import AccountChecker
+
+PROBLEM_KEYWORDS = (
+    "не заходит", "не работает", "не могу войти", "не могу зайти",
+    "неверный пароль", "пароль не подходит", "не принимает пароль",
+    "ошибка входа", "не пускает", "аккаунт не работает",
+)
+REFUND_KEYWORDS = (
+    "возврат", "вернуть деньги", "верните деньги", "вернуть средства",
+    "оформить возврат",
+)
 
 
 # ---------- Вспомогательные функции ----------
@@ -62,6 +73,20 @@ def format_delivery(template: str, login: str, password: str, steam_guard: str,
     for key, value in replacements.items():
         text = text.replace("{" + key + "}", "" if value is None else str(value))
     return text
+
+
+def render_delivery_preview(template: str, rental: bool = False) -> str:
+    """Готовит пример сообщения покупателю по текущему шаблону."""
+    sample = {
+        "login": "demo_login", "password": "DemoPass123",
+        "steam_guard": "ABC12", "email": "demo@example.com",
+        "email_password": "DemoMailPass", "backup_codes": "11111\n22222",
+        "region": "RU", "buyer": "Покупатель", "order_id": "DEMO-1",
+        "lot_key": "500",
+    }
+    if rental:
+        sample.update({"rent_until": "01.01.2027 12:00", "rent_duration": "1 ч."})
+    return format_delivery(template or "", **sample)
 
 
 def parse_time_hhmm(value: str) -> tuple[int, int] | None:
@@ -571,7 +596,7 @@ class FunPayEngine:
                                       chat_id, plan, order_text)
             return
 
-        account = self.storage.reserve_free_for_order(order_text, lot_id)
+        account = self._reserve_account_for_delivery(order_text, lot_id, order_id)
         if account is None:
             self.log.warn(f"Заказ №{order_id}: свободный аккаунт не найден — сообщаем покупателю")
             self._send(acc, order, buyer, self.settings.get("sold_out_text"))
@@ -617,9 +642,10 @@ class FunPayEngine:
                 f"Заказ №{order_id}: выдан аккаунт «{account['login']}» (ключ {account['lot_key']}), "
                 f"статус — {STATUS_SOLD}"
             )
-            self._notify(
+            self._notify_buttons(
                 f"Новый заказ №{order_id} выдан: лот {account['lot_key']}, аккаунт {account['login']}, "
-                f"сумма {price:g}. Покупатель: {buyer or 'неизвестен'}"
+                f"сумма {price:g}. Покупатель: {buyer or 'неизвестен'}{self._buyer_note(buyer)}",
+                [[("Заменить аккаунт", f"/replace {order_id}")]],
             )
             self._check_stock_after_sale(account["lot_key"])
         else:
@@ -672,7 +698,7 @@ class FunPayEngine:
                 )
                 return
 
-        account = self.storage.reserve_free_for_order(order_text, plan_key)
+        account = self._reserve_account_for_delivery(order_text, plan_key, order_id)
         if account is None:
             self.log.warn(f"Заказ №{order_id} (аренда): свободный аккаунт для лота {plan_key} не найден")
             busy_text = self.settings.get("rental_busy_text") or self.settings.get("sold_out_text")
@@ -720,9 +746,12 @@ class FunPayEngine:
                 f"Заказ №{order_id}: выдан аккаунт «{account['login']}» в аренду на "
                 f"{format_duration_minutes(duration)} до {format_ts(ends_at)}"
             )
-            self._notify(
+            self._notify_buttons(
                 f"Новый заказ №{order_id} (аренда): лот {plan_key}, аккаунт {account['login']}, "
                 f"до {format_ts(ends_at)}, сумма {price:g}. Покупатель: {buyer or 'неизвестен'}"
+                f"{self._buyer_note(buyer)}",
+                [[("Продлить +1ч", f"/extend {rental['id']} 60"),
+                  ("Завершить", f"/finish {rental['id']}")]],
             )
             self._check_stock_after_sale(account["lot_key"])
         else:
@@ -765,6 +794,22 @@ class FunPayEngine:
             except Exception as exc:  # noqa: BLE001
                 self.log.error(f"Ошибка уведомления {channel}: {type(exc).__name__}: {exc}")
 
+    def _notify_buttons(self, text: str, buttons):
+        """Уведомление с inline-кнопками (для Telegram; Lolka получает текст)."""
+        sent = False
+        for channel, notifier in (("Telegram", self.notifier), ("Lolka", self.lolka_notifier)):
+            if notifier is None:
+                continue
+            try:
+                if channel == "Telegram" and hasattr(notifier, "send_buttons"):
+                    ok = notifier.send_buttons(str(text), buttons)
+                else:
+                    ok = notifier.send(str(text))
+                sent = bool(ok) or sent
+            except Exception as exc:  # noqa: BLE001
+                self.log.error(f"Ошибка уведомления {channel}: {type(exc).__name__}: {exc}")
+        return sent
+
     def _send_message_to_chat(self, acc, chat_id, text) -> bool:
         if acc is None or not text or chat_id in (None, ""):
             return False
@@ -794,6 +839,193 @@ class FunPayEngine:
         except Exception as exc:  # noqa: BLE001
             self.log.error(f"Ошибка отправки сообщения: {exc}")
             return False
+
+    def _buyer_note(self, buyer: str) -> str:
+        if not buyer:
+            return ""
+        try:
+            history = self.storage.buyer_history(buyer)
+        except Exception:  # noqa: BLE001
+            return ""
+        total = int(history.get("total") or 0)
+        refunds = int(history.get("refunds") or 0)
+        if total <= 1 and refunds <= 0:
+            return ""
+        note = f" История покупателя: заказов {total}, возвратов {refunds}"
+        if refunds > 0:
+            note += " ⚠"
+        return note
+
+    def _reserve_account_for_delivery(self, order_text: str, lot_key, order_id: str = ""):
+        """Берёт свободный аккаунт; при включённой проверке отбраковывает нерабочие."""
+        check_enabled = bool(self.settings.get("pre_delivery_check"))
+        while True:
+            account = self.storage.reserve_free_for_order(order_text, lot_key)
+            if account is None:
+                return None
+            if not check_enabled:
+                return account
+            try:
+                result = self.account_checker.check_account(account, change_password=False)
+            except Exception as exc:  # noqa: BLE001
+                self.log.warn(f"Заказ №{order_id}: проверка перед выдачей не выполнена: {exc}")
+                return account
+            if not isinstance(result, dict):
+                return account
+            ok = bool(result.get("ok"))
+            message = str(result.get("message") or "")
+            try:
+                self.storage.set_check_result(account["id"], ok, message, time.time())
+            except Exception:  # noqa: BLE001
+                pass
+            if ok:
+                self.log.info(f"Заказ №{order_id}: аккаунт «{account['login']}» прошёл проверку перед выдачей")
+                return account
+            if bool(result.get("retryable")):
+                self.log.warn(
+                    f"Заказ №{order_id}: проверка аккаунта «{account['login']}» временно не удалась "
+                    f"({message}) — выдаю без блокировки"
+                )
+                return account
+            self.storage.set_status(account["id"], STATUS_PROBLEM)
+            self.log.warn(
+                f"Заказ №{order_id}: аккаунт «{account['login']}» не прошёл проверку ({message}) — "
+                "помечен «требует внимания», пробую следующий"
+            )
+            self._notify(
+                f"Проверка перед выдачей: аккаунт {account['login']} (лот {account['lot_key']}) "
+                f"помечен «требует внимания»: {message}"
+            )
+
+    def _replace_order_account(self, acc, order):
+        """Заменяет аккаунт в выданном заказе на свободный из того же лота."""
+        if not order:
+            return False, "Заказ не найден."
+        order_id = str(order.get("order_id") or "").strip().lstrip("#")
+        if str(order.get("order_kind") or "sale") == "rent":
+            return False, "Для аренды замена не поддерживается — используйте продление или завершение."
+        count = int(order.get("replacement_count") or 0)
+        if count >= 3:
+            return False, "Достигнут лимит автозамен (3) по этому заказу."
+        lot_key = str(order.get("lot_key") or "").strip()
+        old_account_id = order.get("account_id")
+        old_account = self.storage.get_account(int(old_account_id)) if old_account_id else None
+        if not lot_key and old_account:
+            lot_key = str(old_account.get("lot_key") or "")
+        description = str(order.get("description") or "")
+        new_account = self._reserve_account_for_delivery(description, lot_key, order_id)
+        if new_account is None:
+            return False, f"Нет свободного аккаунта для замены по лоту {lot_key or 'не указан'}."
+        old_status = (old_account or {}).get("status")
+        if old_account_id:
+            try:
+                self.storage.set_status(int(old_account_id), STATUS_PROBLEM)
+            except Exception:  # noqa: BLE001
+                pass
+        secret = (new_account.get("steam_guard") or "").strip()
+        try:
+            guard = generate_steam_guard_code(secret) if secret else ""
+        except Exception:  # noqa: BLE001
+            guard = ""
+        text = format_delivery(
+            self.settings.get("delivery_template"),
+            new_account["login"], new_account["password"], guard,
+            email=new_account.get("email") or "",
+            email_password=new_account.get("email_password") or "",
+            backup_codes=new_account.get("backup_codes") or "",
+            region=new_account.get("region") or "",
+            order_id=order_id, lot_key=lot_key,
+            buyer=str(order.get("buyer") or ""),
+        )
+        ok = self._send_message_to_chat(acc, order.get("chat_id"), text)
+        if not ok:
+            self.storage.set_status(new_account["id"], STATUS_FREE)
+            if old_account_id and old_status:
+                try:
+                    self.storage.set_status(int(old_account_id), old_status)
+                except Exception:  # noqa: BLE001
+                    pass
+            return False, "Не удалось отправить данные замены покупателю."
+        self.storage.set_status(new_account["id"], STATUS_SOLD)
+        self.storage.upsert_order(
+            order_id, account_id=new_account["id"], account_login=new_account["login"],
+            status=ORDER_DELIVERED, replacement_count=count + 1,
+        )
+        message = f"Заказ №{order_id}: аккаунт заменён на «{new_account['login']}» (лот {lot_key})"
+        self.log.info(message)
+        self._notify(message + f". Покупатель: {order.get('buyer') or 'неизвестен'}")
+        return True, message
+
+    def _handle_buyer_issue(self, acc, msg, chat_id, author, text, now) -> bool:
+        """Реакция на жалобу покупателя: автозамена или заявка на возврат."""
+        low = str(text or "").lower()
+        is_problem = any(keyword in low for keyword in PROBLEM_KEYWORDS)
+        is_refund = any(keyword in low for keyword in REFUND_KEYWORDS)
+        if not (is_problem or is_refund):
+            return False
+        try:
+            order = self.storage.latest_order_for_chat(chat_id, author, sale_only=False)
+        except Exception:  # noqa: BLE001
+            order = None
+        if not order:
+            return False
+        order_id = str(order.get("order_id") or "")
+        if is_refund:
+            self.log.warn(f"Заявка на возврат: заказ №{order_id}, покупатель {author or '—'}")
+            self._send_message_to_chat(
+                acc, chat_id, "Передал запрос на возврат продавцу — ожидайте ответа.")
+            self._notify(
+                f"Заявка на возврат: заказ №{order_id}, покупатель {author or 'неизвестен'}. "
+                f"{str(text or '')[:160]}"
+            )
+            return True
+        if not bool(self.settings.get("auto_replace_enabled")):
+            self._send_message_to_chat(acc, chat_id, "Передал продавцу — он проверит аккаунт и ответит.")
+            self._notify(
+                f"Жалоба на аккаунт: заказ №{order_id}, покупатель {author or 'неизвестен'}. "
+                f"{str(text or '')[:160]}"
+            )
+            return True
+        if str(order.get("order_kind") or "sale") == "rent":
+            self.log.warn(f"Жалоба на аренду по заказу №{order_id}: требуется решение продавца")
+            self._notify(
+                f"Жалоба на аренду: заказ №{order_id}, покупатель {author or 'неизвестен'}. "
+                f"{str(text or '')[:160]}"
+            )
+            self._send_message_to_chat(acc, chat_id, "Передал продавцу — он проверит аренду и ответит.")
+            return True
+        try:
+            window_hours = float(str(self.settings.get("auto_replace_window_hours") or 48).replace(",", "."))
+        except (TypeError, ValueError):
+            window_hours = 48.0
+        try:
+            created_at = float(order.get("created_at") or 0)
+        except (TypeError, ValueError):
+            created_at = 0.0
+        if window_hours > 0 and created_at and (now - created_at) > window_hours * 3600:
+            self.log.warn(
+                f"Жалоба по заказу №{order_id}: заказ старше {window_hours:g} ч — "
+                "автозамена не выполняется"
+            )
+            self._send_message_to_chat(
+                acc, chat_id, "Заказ оформлен давно — передал продавцу, он свяжется с вами.")
+            self._notify(
+                f"Жалоба на аккаунт по заказу №{order_id} (старше {window_hours:g} ч): "
+                f"автозамена не выполнена. Покупатель: {author or 'неизвестен'}. "
+                f"{str(text or '')[:160]}"
+            )
+            return True
+        ok, message = self._replace_order_account(acc, order)
+        if ok:
+            return True
+        self.log.warn(f"Автозамена по заказу №{order_id} не выполнена: {message}")
+        self._send_message_to_chat(
+            acc, chat_id, "Свободной замены сейчас нет — передал продавцу, он свяжется с вами.")
+        self._notify(
+            f"Не удалось автозаменить аккаунт по заказу №{order_id}: {message}. "
+            f"Покупатель: {author or 'неизвестен'}"
+        )
+        return True
 
     # ---------- Возвраты ----------
     def _handle_order_status_changed(self, acc, order):
@@ -957,11 +1189,30 @@ class FunPayEngine:
         return updated
 
     # ---------- Автоответы и отзывы ----------
+    def _scenario_reply_for_message(self, low_text: str) -> str:
+        if any(k in low_text for k in ("не приходит код", "нет кода", "код не приходит",
+                                       "не приходит steam", "не приходит guard")):
+            return ("Проверьте, что запрашиваете новый код Steam Guard и вводите его до истечения "
+                    "30 секунд. Если код не приходит, напишите продавцу — поможем.")
+        if any(k in low_text for k in ("продлить", "продление", "продлевается")):
+            return ("Чтобы продлить аренду, оплатите продление на нужный срок. Если оплата уже "
+                    "прошла — напишите нам, проверим.")
+        if any(k in low_text for k in REFUND_KEYWORDS):
+            return "Запрос на возврат передан продавцу — ожидайте ответа."
+        if any(k in low_text for k in PROBLEM_KEYWORDS):
+            return ("Если аккаунт не работает, напишите «не заходит» — продавец проверит аккаунт "
+                    "и по возможности заменит его.")
+        return ""
+
     def _reply_text_for_message(self, text: str) -> str:
         low_text = (text or "").lower()
         for keywords, reply in parse_auto_reply_rules(self.settings.get("auto_reply_rules") or ""):
             if any(keyword in low_text for keyword in keywords):
                 return reply
+        if bool(self.settings.get("auto_reply_scenarios")):
+            scenario = self._scenario_reply_for_message(low_text)
+            if scenario:
+                return scenario
         return (self.settings.get("auto_reply_text") or "").strip()
 
     def _review_rating_matches(self, stars, mode) -> bool:
@@ -1037,6 +1288,9 @@ class FunPayEngine:
         review_log = self.storage.get_review_log(order_id) or {}
         order_record = self.storage.get_order(order_id)
         rental = self.storage.get_rental_by_order(order_id)
+        order_kind = str((order_record or {}).get("order_kind") or "").strip().lower()
+        is_rental = bool(rental) or order_kind == "rent"
+        order_description = str((order_record or {}).get("description") or "").strip()
         buyer_name = ""
         if order_record:
             buyer_name = str(order_record.get("buyer") or "")
@@ -1055,9 +1309,31 @@ class FunPayEngine:
             rent_duration_minutes = int(rental.get("duration_minutes") or 0) if rental else 0
         except (TypeError, ValueError):
             rent_duration_minutes = 0
+        plan = None
+        if is_rental:
+            if order_description:
+                plan = self._find_rental_plan(order_description, lot_key)
+            if plan is None and lot_key:
+                plan = parse_rental_plans(
+                    self.settings.get("rental_plans") or "").get(lot_key.strip().lower())
+            if rent_duration_minutes <= 0 and plan:
+                rent_duration_minutes = int(plan.get("minutes") or 0)
+        rent_duration_text = (format_duration_minutes(rent_duration_minutes)
+                              if rent_duration_minutes else "")
+        rent_label = ""
+        if is_rental and plan:
+            raw_label = str(plan.get("label") or "").strip()
+            raw_duration = str(plan.get("duration_text") or "").strip()
+            if raw_label and raw_label.casefold() != raw_duration.casefold():
+                rent_label = raw_label
+        if is_rental and not rent_label:
+            rent_label = rent_duration_text or (str(plan.get("duration_text") or "") if plan else "")
+        order_kind_text = "аренда" if is_rental else "покупка"
+        thanks_text = "Спасибо за аренду" if is_rental else "Спасибо за покупку"
         self.log.info(f"Отзыв по заказу №{order_id}"
                       f" (оценка: {stars if stars is not None else 'неизвестно'}"
-                      f"{', лот ' + lot_key if lot_key else ''})")
+                      f"{', лот ' + lot_key if lot_key else ''}"
+                      f", тип: {order_kind_text})")
 
         placeholders = {
             "buyer": buyer_name,
@@ -1066,8 +1342,16 @@ class FunPayEngine:
             "review": review_text,
             "review_text": review_text,
             "lot_key": lot_key,
-            "rent_duration": format_duration_minutes(rent_duration_minutes) if rent_duration_minutes else "",
+            "order_kind": order_kind_text,
+            "purchase_type": order_kind_text,
+            "thanks": thanks_text,
+            "rent_label": rent_label,
+            "rental_label": rent_label,
+            "rent_duration": rent_duration_text,
+            "rent_duration_text": rent_duration_text,
             "rent_until": format_ts(rental.get("ends_at")) if rental else "",
+            "order_description": order_description,
+            "lot_title": order_description,
             "bonus_minutes": "",
             "bonus_duration": "",
             "bonus_until": "",
@@ -1101,7 +1385,11 @@ class FunPayEngine:
                 elif review_log.get("replied_at"):
                     pass
                 else:
-                    template = self.settings.get("review_reply_text") or ""
+                    if is_rental:
+                        template = (self.settings.get("review_reply_rental_text")
+                                    or self.settings.get("review_reply_text") or "")
+                    else:
+                        template = self.settings.get("review_reply_text") or ""
                     reply_text = format_delivery(template, "", "", "", **placeholders).strip()
                     if reply_text and bonus_eligible:
                         if not any(token in template for token in
@@ -1206,6 +1494,9 @@ class FunPayEngine:
                     self._handle_refund(match.group(1))
             return
 
+        text = str(_get(msg, "text", default="") or "")
+        if self._handle_buyer_issue(acc, msg, chat_id, author, text, now):
+            return
         if not bool(self.settings.get("auto_reply")):
             return
         if chat_key in self._replied_chats:
@@ -1511,10 +1802,10 @@ class FunPayEngine:
                     lot_key = os.path.splitext(name)[0].strip()
                 elif ext == ".csv":
                     text = read_text_file(path)
-                    records, lot_key = parse_csv_records_with_lot(text)
+                    records, lot_key = parse_csv_records_with_lot_cost(text)
                     lot_key = (lot_key or os.path.splitext(name)[0]).strip()
                 else:
-                    records, lot_key = parse_xlsx_records(path)
+                    records, lot_key = parse_xlsx_records(path, include_cost=True)
                     lot_key = (lot_key or os.path.splitext(name)[0]).strip()
                 if not lot_key:
                     raise ValueError("не указан ключ лота (имя файла или столбец lot_key)")
@@ -1677,8 +1968,12 @@ class FunPayEngine:
         stripped = (text or "").strip()
         cmd = stripped.split()[0].lower() if stripped else ""
         if cmd in ("/start", "/help"):
-            return ("Команды: /status — состояние движка, /stock — остатки склада, "
-                    "/sales — продажи и аренда, /rentals — активные аренды, /help — эта справка.")
+            return ("Команды: /menu — кнопки пульта, /status — состояние движка, /stock — остатки склада, "
+                    "/sales — продажи и аренда, /orders — последние заказы, /profit — прибыль, "
+                    "/rentals — активные аренды, /calendar — календарь аренд на 24 часа, "
+                    "/extend <ID аренды> <минуты> — продлить, /finish <ID аренды> — завершить, "
+                    "/replace <номер заказа> — заменить аккаунт, /buyer <имя> — история покупателя, "
+                    "/pause — остановить движок, /resume — запустить.")
         if cmd == "/status":
             counts = self.storage.stock_counts()
             total_free = sum(c["free"] for c in counts)
@@ -1731,12 +2026,127 @@ class FunPayEngine:
                 except (TypeError, ValueError):
                     left_min = 0
                 lines.append(
-                    f"№{r['order_id']}: {r.get('account_login') or '—'}, лот {r.get('lot_key')}, "
+                    f"ID {r['id']} · №{r['order_id']}: {r.get('account_login') or '—'}, лот {r.get('lot_key')}, "
                     f"покупатель {r.get('buyer') or '—'}, до {format_ts(r.get('ends_at'))} "
                     f"(осталось ~{left_min} мин.)"
                 )
             return "\n".join(lines)
-        return "Неизвестная команда. Доступны: /status, /stock, /sales, /rentals, /help"
+        if cmd in ("/menu", "/buttons"):
+            return {
+                "text": "Пульт управления FunPay:",
+                "buttons": [
+                    [("Статус", "/status"), ("Остатки", "/stock")],
+                    [("Заказы", "/orders"), ("Прибыль", "/profit")],
+                    [("Аренды", "/rentals"), ("Календарь", "/calendar")],
+                    [("Справка", "/help")],
+                ],
+            }
+        if cmd == "/orders":
+            orders = self.storage.list_orders(10)
+            if not orders:
+                return "Заказов пока нет."
+            lines = ["Последние заказы:"]
+            for o in orders:
+                kind = "аренда" if o.get("order_kind") == "rent" else "продажа"
+                lines.append(
+                    f"№{o.get('order_id')} · {kind} · покупатель {o.get('buyer') or '—'} · "
+                    f"лот {o.get('lot_key') or '—'} · {float(o.get('price') or 0):g} · {o.get('status') or ''}"
+                )
+            return "\n".join(lines)
+        if cmd == "/profit":
+            st = self.storage.stats()
+            return (
+                f"Сегодня: выручка {st['today_revenue']:.2f}, закупка {st['today_cost']:.2f}, "
+                f"прибыль {st['today_profit']:.2f}.\n"
+                f"Всего: выручка {st['total_revenue']:.2f}, закупка {st['total_cost']:.2f}, "
+                f"прибыль {st['total_profit']:.2f}."
+            )
+        if cmd == "/calendar":
+            rentals = self.storage.active_rentals()
+            if not rentals:
+                return "Активных аренд нет."
+            now = time.time()
+            lines = ["Календарь аренд (ближайшие 24 часа):"]
+            soon = [r for r in rentals if float(r.get("ends_at") or 0) <= now + 86400]
+            if not soon:
+                lines.append("В ближайшие 24 часа аренды не заканчиваются.")
+            for r in soon:
+                try:
+                    left_min = max(0, int((float(r["ends_at"]) - now) // 60))
+                except (TypeError, ValueError):
+                    left_min = 0
+                lines.append(
+                    f"ID {r['id']} · №{r['order_id']}: {r.get('account_login') or '—'}, "
+                    f"лот {r.get('lot_key')}, до {format_ts(r.get('ends_at'))} (~{left_min} мин.)"
+                )
+            lines.append(f"Всего активных аренд: {len(rentals)}")
+            return "\n".join(lines)
+        if cmd == "/buyer":
+            parts = stripped.split(maxsplit=1)
+            if len(parts) < 2:
+                return "Использование: /buyer <имя покупателя>"
+            name = parts[1].strip()
+            h = self.storage.buyer_history(name)
+            return (f"Покупатель {name}: заказов {h['total']}, выдано {h['delivered']}, "
+                    f"возвратов {h['refunds']}, ошибок {h['errors']}.")
+        if cmd == "/replace":
+            parts = stripped.split(maxsplit=1)
+            if len(parts) < 2:
+                return "Использование: /replace <номер заказа>"
+            order = self.storage.get_order(parts[1].strip())
+            if not order:
+                return "Заказ не найден."
+            if str(order.get("order_kind") or "sale") == "rent":
+                return "Для аренды замена не поддерживается — используйте /extend или /finish."
+            acc = getattr(self, "_acc", None)
+            if acc is None:
+                return "Нет активного подключения к FunPay."
+            _ok, message = self._replace_order_account(acc, order)
+            return message
+        if cmd == "/extend":
+            parts = stripped.split()
+            if len(parts) < 3:
+                return "Использование: /extend <ID аренды> <минуты>"
+            try:
+                rental_id = int(parts[1])
+                minutes = int(parts[2])
+            except ValueError:
+                return "ID аренды и минуты должны быть числами."
+            if minutes <= 0:
+                return "Минуты должны быть больше 0."
+            updated = self.extend_rental(rental_id, minutes, acc=getattr(self, "_acc", None))
+            if not updated:
+                return "Активная аренда не найдена."
+            return (f"Аренда ID {rental_id} продлена на {format_duration_minutes(minutes)} "
+                    f"до {format_ts(updated.get('ends_at'))}.")
+        if cmd == "/finish":
+            parts = stripped.split()
+            if len(parts) < 2:
+                return "Использование: /finish <ID аренды>"
+            try:
+                rental_id = int(parts[1])
+            except ValueError:
+                return "ID аренды должен быть числом."
+            rental = self.storage.get_rental(rental_id)
+            if not rental:
+                return "Аренда не найдена."
+            if rental.get("status") != RENTAL_ACTIVE:
+                return "Аренда уже не активна."
+            self.finish_rental(rental_id, acc=getattr(self, "_acc", None))
+            return f"Аренда ID {rental_id} завершена досрочно."
+        if cmd in ("/pause", "/stop"):
+            if not self.running:
+                return "Движок уже остановлен."
+            self.stop()
+            return "Движок останавливается."
+        if cmd == "/resume":
+            if self.running:
+                return "Движок уже работает."
+            self.start()
+            return "Движок запускается."
+        return ("Неизвестная команда. Доступны: /menu, /status, /stock, /sales, /orders, "
+                "/profit, /rentals, /calendar, /extend, /finish, /replace, /buyer, "
+                "/pause, /resume, /help")
 
     def _poll_telegram(self, acc, now=None):
         now = time.time() if now is None else now
